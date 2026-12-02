@@ -8,12 +8,12 @@ import 'package:ffmpeg_kit_flutter_new_video/ffprobe_kit.dart';
 import 'package:ffmpeg_kit_flutter_new_video/return_code.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:gal/gal.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import 'package:video_player/video_player.dart';
 
 const kBg = Color(0xFF0B0F1A);
@@ -21,11 +21,81 @@ const kSurface = Color(0xFF1A2236);
 const kAccent = Color(0xFFFF4D8D);
 const kAccent2 = Color(0xFFFFB84D);
 
-Future<void> main() async {
-  WidgetsFlutterBinding.ensureInitialized();
-  FlutterForegroundTask.initCommunicationPort();
-  await WatermarkSettings.load();
-  runApp(const MagicApp());
+void main() {
+  runZonedGuarded(() {
+    WidgetsFlutterBinding.ensureInitialized();
+    FlutterForegroundTask.initCommunicationPort();
+    FlutterError.onError = (d) {
+      CrashGuard.logError('${d.exceptionAsString()}\n${d.stack}');
+      FlutterError.presentError(d);
+    };
+    runApp(const MagicApp());
+  }, (e, s) {
+    CrashGuard.logError('$e\n$s');
+  });
+}
+
+// ───────────────────── تقرير القفل (Crash Guard) ─────────────────────
+
+/// بيسجّل آخر مرحلة/أمر كان شغال. لو التطبيق اتقفل فجأة (قتل من النظام)
+/// الملف بيفضل "RUNNING" وأول ما تفتح التطبيق بيظهر لك التقرير.
+class CrashGuard {
+  static Future<File> _f(String name) async {
+    final d = await getApplicationDocumentsDirectory();
+    return File('${d.path}/$name');
+  }
+
+  static Future<void> mark(String stage) async {
+    try {
+      final f = await _f('last_run.txt');
+      await f.writeAsString('RUNNING\n$stage\n${DateTime.now()}');
+    } catch (_) {}
+  }
+
+  static Future<void> done() async {
+    try {
+      final f = await _f('last_run.txt');
+      await f.writeAsString('DONE');
+    } catch (_) {}
+  }
+
+  static Future<void> logError(String msg) async {
+    try {
+      final f = await _f('errors.txt');
+      var old = await f.exists() ? await f.readAsString() : '';
+      if (old.length > 20000) old = old.substring(old.length - 10000);
+      await f.writeAsString('$old\n[${DateTime.now()}] $msg\n');
+    } catch (_) {}
+  }
+
+  static Future<String?> previousCrash() async {
+    try {
+      final f = await _f('last_run.txt');
+      if (!await f.exists()) return null;
+      final t = await f.readAsString();
+      return t.startsWith('RUNNING') ? t : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<String> errorsTail() async {
+    try {
+      final f = await _f('errors.txt');
+      if (!await f.exists()) return '';
+      final t = await f.readAsString();
+      return t.length > 3000 ? t.substring(t.length - 3000) : t;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  static Future<void> clearErrors() async {
+    try {
+      final f = await _f('errors.txt');
+      if (await f.exists()) await f.delete();
+    } catch (_) {}
+  }
 }
 
 // ───────────────────────── App ─────────────────────────
@@ -116,12 +186,9 @@ class SourceVideo {
   bool hasAudio;
   bool noAudio = false; // اتأكدنا فعلاً إن الصوت مش بيشتغل مع الفيديو ده
   bool analyzed = false;
-  bool muted = false; // كتم صوت المقطع (في وضع تقسيم الشاشة)
+  bool muted = false;
   List<double> scores = []; // درجة اهتمام كل ثانية (0..1)
   List<double> cuts = []; // أوقات تغيّر المشهد
-
-  /// كتابة وصور خاصة بالمقطع ده (في وضع تقسيم الشاشة)
-  final List<OverlayItem> overlays = [];
 
   SourceVideo({
     required this.path,
@@ -138,6 +205,7 @@ class ClipPlan {
   final double len; // طول المقطع في المونتاج
   bool slow;
   final double score;
+  int order; // ترتيب المقطع في المونتاج (مهم لوضع الإيقاع)
 
   ClipPlan({
     required this.source,
@@ -146,145 +214,151 @@ class ClipPlan {
     required this.len,
     required this.slow,
     required this.score,
+    this.order = 0,
   });
 }
 
-// ───────────────────── العلامة المائية الدائمة ─────────────────────
+/// جزء مقصوص من فيديو (بيستخدم في تقسيم الشاشة)
+class Seg {
+  final SourceVideo v;
+  final double start;
+  final double len;
+  const Seg(this.v, this.start, this.len);
+}
 
-/// إعدادات العلامة المائية: بتتحفظ على الجهاز وبتفضل لحد ما تغيّرها
-class WatermarkSettings {
-  static String? path;
-  static int corner = 3; // 0 أعلى يسار / 1 أعلى يمين / 2 أسفل يسار / 3 أسفل يمين / 4 منتصف
-  static double size = 0.18; // نسبة من عرض الفيديو
-  static double opacity = 0.85;
-  static double margin = 0.03; // نسبة من أصغر ضلع
+/// جانب في تقسيم الشاشة: ليه قايمة فيديوهات، وكتم، وستايل
+class SplitZone {
+  final List<SourceVideo> clips = [];
+  bool muted = false;
+  String style = 'none';
+}
 
-  static bool get hasImage => path != null && File(path!).existsSync();
+// ───────────────────── أدوات FFmpeg مشتركة ─────────────────────
 
-  static Future<void> load() async {
-    try {
-      final p = await SharedPreferences.getInstance();
-      path = p.getString('wm_path');
-      corner = p.getInt('wm_corner') ?? 3;
-      size = p.getDouble('wm_size') ?? 0.18;
-      opacity = p.getDouble('wm_opacity') ?? 0.85;
-      margin = p.getDouble('wm_margin') ?? 0.03;
-      if (path != null && !File(path!).existsSync()) path = null;
-    } catch (_) {}
+/// [only]: لو اتحدد، بنحتفظ بس بسطور اللوج اللي فيها النص ده (توفير ذاكرة)
+Future<String?> ffRunForLogs(String cmd, void Function(int ms)? onTime, {String? only}) async {
+  final buf = StringBuffer();
+  final c = Completer<String?>();
+  await FFmpegKit.executeAsync(
+    cmd,
+    (session) async {
+      final code = await session.getReturnCode();
+      c.complete(ReturnCode.isSuccess(code) ? buf.toString() : null);
+    },
+    (log) {
+      final m = log.getMessage();
+      if (only == null || m.contains(only)) buf.write('$m\n');
+    },
+    onTime == null ? null : (s) => onTime(s.getTime().toInt()),
+  );
+  return c.future;
+}
+
+Future<double?> ffDurationOf(String path) async {
+  try {
+    final s = await FFprobeKit.getMediaInformation(path);
+    final d = double.tryParse(s.getMediaInformation()?.getDuration() ?? '');
+    return (d != null && d > 0) ? d : null;
+  } catch (_) {
+    return null;
   }
+}
 
-  static Future<void> save() async {
-    try {
-      final p = await SharedPreferences.getInstance();
-      if (path == null) {
-        await p.remove('wm_path');
-      } else {
-        await p.setString('wm_path', path!);
-      }
-      await p.setInt('wm_corner', corner);
-      await p.setDouble('wm_size', size);
-      await p.setDouble('wm_opacity', opacity);
-      await p.setDouble('wm_margin', margin);
-    } catch (_) {}
+bool rangesOverlap(List<List<double>> used, double s, double e) {
+  return used.any((u) => s < u[1] + 0.3 && e > u[0] - 0.3);
+}
+
+double scoreWindow(SourceVideo v, double s, double len) {
+  final a = s.floor();
+  final b = min(v.scores.length - 1, (s + len).ceil() - 1);
+  if (a >= v.scores.length || b < a) return 0.0;
+  var sum = 0.0;
+  var n = 0;
+  for (var i = a; i <= b; i++) {
+    sum += v.scores[i];
+    n++;
   }
+  double sc = n == 0 ? 0.0 : sum / n;
+  for (final c in v.cuts) {
+    if (c > s + 0.4 && c < s + len - 0.4) {
+      sc -= 0.5; // قطع مشهد في نص المقطع = مش حلو
+      break;
+    }
+  }
+  return sc;
+}
 
-  /// بينسخ الصورة لمجلد التطبيق عشان ما تضيعش لو اتمسحت من المعرض
-  static Future<bool> setImage(String src) async {
-    try {
-      final base = await getApplicationDocumentsDirectory();
-      final dir = Directory('${base.path}/Watermark');
-      if (await dir.exists()) await dir.delete(recursive: true);
-      await dir.create(recursive: true);
-      var ext = src.contains('.') ? src.split('.').last.toLowerCase() : 'png';
-      if (ext.length > 4) ext = 'png';
-      final dest = '${dir.path}/wm_${DateTime.now().millisecondsSinceEpoch}.$ext';
-      await File(src).copy(dest);
-      path = dest;
-      await save();
-      return true;
-    } catch (_) {
-      return false;
+/// تحليل الفيديو (صوت + حركة) وحساب درجة اهتمام كل ثانية
+Future<void> analyzeSource(SourceVideo v, bool Function() cancelled, void Function(double) onP) async {
+  final totalMs = max(1.0, v.duration * 1000);
+  String? audioText;
+  if (v.hasAudio) {
+    audioText = await ffRunForLogs(
+      '-hide_banner -loglevel info -i "${v.path}" -vn '
+      '-af "aresample=44100,asetnsamples=n=44100:p=0,astats=metadata=1:reset=1,'
+      'ametadata=print:key=lavfi.astats.Overall.RMS_level" -f null -',
+      (ms) => onP(0.4 * (ms / totalMs).clamp(0.0, 1.0).toDouble()),
+      only: 'lavfi.',
+    );
+  }
+  if (cancelled()) return;
+
+  final base = v.hasAudio ? 0.4 : 0.0;
+  final span = v.hasAudio ? 0.6 : 1.0;
+  final motionText = await ffRunForLogs(
+    '-hide_banner -loglevel info -i "${v.path}" -an '
+    '-vf "fps=2,scale=160:-2,select=\'gte(scene,0)\',metadata=print:key=lavfi.scene_score" -f null -',
+    (ms) => onP(base + span * (ms / totalMs).clamp(0.0, 1.0).toDouble()),
+    only: 'lavfi.',
+  );
+  if (cancelled()) return;
+
+  final secs = max(1, v.duration.floor());
+
+  final audio = List<double>.filled(secs, 0.0);
+  var gotAudio = false;
+  if (audioText != null) {
+    final re = RegExp(r'lavfi\.astats\.Overall\.RMS_level=(-?inf|-?[0-9]+(?:\.[0-9]+)?)');
+    final ms = re.allMatches(audioText).toList();
+    for (var i = 0; i < ms.length && i < secs; i++) {
+      final s = ms[i].group(1)!;
+      final db = s.contains('inf') ? -90.0 : (double.tryParse(s) ?? -90.0);
+      audio[i] = ((db + 50) / 40).clamp(0.0, 1.0).toDouble();
+      gotAudio = true;
     }
   }
 
-  static Future<void> clear() async {
-    try {
-      final base = await getApplicationDocumentsDirectory();
-      final dir = Directory('${base.path}/Watermark');
-      if (await dir.exists()) await dir.delete(recursive: true);
-    } catch (_) {}
-    path = null;
-    await save();
+  final motion = List<double>.filled(secs, 0.0);
+  final cuts = <double>[];
+  var gotMotion = false;
+  if (motionText != null) {
+    final re = RegExp(r'lavfi\.scene_score=([0-9.]+)');
+    final vals = re.allMatches(motionText).map((m) => double.tryParse(m.group(1)!) ?? 0.0).toList();
+    for (var i = 0; i < vals.length; i++) {
+      final t = i / 2.0;
+      final sec = t.floor();
+      if (vals[i] > 0.45) cuts.add(t);
+      if (sec < secs) {
+        final m = (min(vals[i], 0.45) / 0.25).clamp(0.0, 1.0).toDouble();
+        if (m > motion[sec]) motion[sec] = m;
+        gotMotion = true;
+      }
+    }
   }
-}
 
-/// رسم العلامة المائية (نفس الدالة في المعاينة وفي التصدير)
-void paintWatermark(Canvas canvas, Size frame, ui.Image img) {
-  final minSide = min(frame.width, frame.height);
-  var w = frame.width * WatermarkSettings.size;
-  var h = w * img.height / img.width;
-  final maxH = frame.height * 0.5;
-  if (h > maxH) {
-    h = maxH;
-    w = h * img.width / img.height;
+  final scores = List<double>.filled(secs, 0.0);
+  for (var i = 0; i < secs; i++) {
+    if (gotAudio && gotMotion) {
+      scores[i] = 0.55 * audio[i] + 0.45 * motion[i];
+    } else if (gotAudio) {
+      scores[i] = audio[i];
+    } else if (gotMotion) {
+      scores[i] = motion[i];
+    }
   }
-  final m = minSide * WatermarkSettings.margin;
-  double x;
-  double y;
-  switch (WatermarkSettings.corner) {
-    case 0:
-      x = m;
-      y = m;
-      break;
-    case 1:
-      x = frame.width - w - m;
-      y = m;
-      break;
-    case 2:
-      x = m;
-      y = frame.height - h - m;
-      break;
-    case 3:
-      x = frame.width - w - m;
-      y = frame.height - h - m;
-      break;
-    default:
-      x = (frame.width - w) / 2;
-      y = (frame.height - h) / 2;
-  }
-  canvas.drawImageRect(
-    img,
-    Rect.fromLTWH(0, 0, img.width.toDouble(), img.height.toDouble()),
-    Rect.fromLTWH(x, y, w, h),
-    Paint()
-      ..filterQuality = FilterQuality.high
-      ..color = Color.fromRGBO(255, 255, 255, WatermarkSettings.opacity),
-  );
-}
-
-/// بيرسم العلامة المائية في PNG شفاف بحجم الفيديو
-Future<OverlayLayer?> buildWatermarkLayer(int w, int h, String dir) async {
-  if (!WatermarkSettings.hasImage) return null;
-  final img = await loadUiImage(WatermarkSettings.path!);
-  if (img == null) return null;
-  try {
-    final size = Size(w.toDouble(), h.toDouble());
-    final rec = ui.PictureRecorder();
-    final canvas = Canvas(rec, Offset.zero & size);
-    paintWatermark(canvas, size, img);
-    final pic = rec.endRecording();
-    final out = await pic.toImage(w, h);
-    final bd = await out.toByteData(format: ui.ImageByteFormat.png);
-    out.dispose();
-    if (bd == null) return null;
-    final path = '$dir/watermark_layer.png';
-    await File(path).writeAsBytes(bd.buffer.asUint8List(bd.offsetInBytes, bd.lengthInBytes));
-    return OverlayLayer(path, 0);
-  } catch (_) {
-    return null;
-  } finally {
-    img.dispose();
-  }
+  v.scores = (gotAudio || gotMotion) ? scores : [];
+  v.cuts = cuts;
+  v.analyzed = true;
 }
 
 // ───────────────────── الستايلات (20 ستايل + بدون + مزيج) ─────────────────────
@@ -476,7 +550,7 @@ class VideoThumb extends StatelessWidget {
 // ───────────────────── الطبقات: صور PiP + كتابة حرة ─────────────────────
 
 /// عنصر فوق الفيديو (صورة أو كتابة). الإحداثيات نسب من 0 لـ 1 من حجم الفيديو
-/// (أو حجم الخانة في تقسيم الشاشة) فبتتطبق بنفس المكان بالظبط على أي جودة أو أبعاد.
+/// فبتتطبق بنفس المكان بالظبط على أي جودة أو أبعاد.
 class OverlayItem {
   final bool isImage;
   ui.Image? image;
@@ -633,26 +707,19 @@ void paintOverlayItem(Canvas canvas, Size frame, OverlayItem it) {
   canvas.restore();
 }
 
-/// طبقة PNG شفافة جاهزة للتركيب. (x, y) مكانها على الفيديو النهائي
 class OverlayLayer {
   final String png;
   final int timing;
-  final int x;
-  final int y;
-  const OverlayLayer(this.png, this.timing, [this.x = 0, this.y = 0]);
+  const OverlayLayer(this.png, this.timing);
 }
 
-/// بيرسم كل العناصر في صور شفافة (صورة لكل وقت ظهور).
-/// الحجم (w, h) هو حجم الفيديو كله أو حجم خانة معينة، و(x, y) مكانها.
+/// بيرسم كل العناصر في صور شفافة بحجم الفيديو (صورة لكل وقت ظهور)
 Future<List<OverlayLayer>> buildOverlayLayers(
   List<OverlayItem> items,
   int w,
   int h,
-  String dir, {
-  String tag = '',
-  int x = 0,
-  int y = 0,
-}) async {
+  String dir,
+) async {
   final out = <OverlayLayer>[];
   final size = Size(w.toDouble(), h.toDouble());
   for (var t = 0; t < 3; t++) {
@@ -669,9 +736,9 @@ Future<List<OverlayLayer>> buildOverlayLayers(
       final bd = await img.toByteData(format: ui.ImageByteFormat.png);
       img.dispose();
       if (bd == null) continue;
-      final path = '$dir/overlay_${tag}_$t.png';
+      final path = '$dir/overlay_$t.png';
       await File(path).writeAsBytes(bd.buffer.asUint8List(bd.offsetInBytes, bd.lengthInBytes));
-      out.add(OverlayLayer(path, t, x, y));
+      out.add(OverlayLayer(path, t));
     } catch (_) {}
   }
   return out;
@@ -695,7 +762,7 @@ Future<List<OverlayLayer>> buildOverlayLayers(
       enable = ":enable='gt(t,${max(0.0, total - 5).toStringAsFixed(3)})'";
     }
     fc.add('[$idx:v]format=rgba[ov$i]');
-    fc.add('$cur[ov$i]overlay=${layers[i].x}:${layers[i].y}$enable[ot$i]');
+    fc.add('$cur[ov$i]overlay=0:0$enable[ot$i]');
     cur = '[ot$i]';
   }
   return (fc: fc, label: cur);
@@ -804,19 +871,17 @@ class OverlaysCard extends StatelessWidget {
   }
 }
 
-/// محرر الطبقات: معاينة بنسبة الفيديو النهائي (أو الخانة)، اسحب وكبّر وكتابة حرة
+/// محرر الطبقات: معاينة بنسبة الفيديو النهائي، اسحب وكبّر وكتابة حرة
 class OverlayEditorPage extends StatefulWidget {
   final List<OverlayItem> items;
   final double aspect;
   final String? backdropVideo;
-  final String title;
 
   const OverlayEditorPage({
     super.key,
     required this.items,
     required this.aspect,
     this.backdropVideo,
-    this.title = 'محرر الصور والكتابة',
   });
 
   @override
@@ -1215,7 +1280,7 @@ class _OverlayEditorPageState extends State<OverlayEditorPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text(widget.title, style: const TextStyle(fontSize: 16)),
+        title: const Text('محرر الصور والكتابة', style: TextStyle(fontSize: 16)),
         backgroundColor: kBg,
         actions: [
           TextButton(
@@ -1256,270 +1321,6 @@ class _OverlayEditorPageState extends State<OverlayEditorPage> {
   }
 }
 
-// ───────────────────── صفحة إعدادات العلامة المائية ─────────────────────
-
-class _WmPreviewPainter extends CustomPainter {
-  final ui.Image? img;
-  _WmPreviewPainter(this.img);
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    canvas.clipRect(Offset.zero & size);
-    final i = img;
-    if (i != null) paintWatermark(canvas, size, i);
-  }
-
-  @override
-  bool shouldRepaint(covariant _WmPreviewPainter oldDelegate) => true;
-}
-
-class WatermarkPage extends StatefulWidget {
-  const WatermarkPage({super.key});
-
-  @override
-  State<WatermarkPage> createState() => _WatermarkPageState();
-}
-
-class _WatermarkPageState extends State<WatermarkPage> {
-  final _picker = ImagePicker();
-  ui.Image? _img;
-  String _aspect = '9:16';
-  bool _busy = false;
-
-  static const _cornerNames = ['أعلى يسار', 'أعلى يمين', 'أسفل يسار', 'أسفل يمين', 'المنتصف'];
-  static const _aspects = {
-    '9:16': 'ريلز 9:16',
-    '16:9': 'يوتيوب 16:9',
-    '1:1': 'مربع 1:1',
-  };
-
-  @override
-  void initState() {
-    super.initState();
-    _reload();
-  }
-
-  @override
-  void dispose() {
-    _img?.dispose();
-    super.dispose();
-  }
-
-  void _toast(String msg) {
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
-  }
-
-  Future<void> _reload() async {
-    ui.Image? img;
-    if (WatermarkSettings.hasImage) {
-      img = await loadUiImage(WatermarkSettings.path!);
-    }
-    if (!mounted) {
-      img?.dispose();
-      return;
-    }
-    final old = _img;
-    setState(() => _img = img);
-    old?.dispose();
-  }
-
-  Future<void> _pick() async {
-    final x = await _picker.pickImage(source: ImageSource.gallery);
-    if (x == null) return;
-    setState(() => _busy = true);
-    final ok = await WatermarkSettings.setImage(x.path);
-    if (!ok) _toast('تعذر حفظ الصورة دي');
-    await _reload();
-    if (mounted) setState(() => _busy = false);
-  }
-
-  Future<void> _remove() async {
-    await WatermarkSettings.clear();
-    await _reload();
-  }
-
-  Widget _slider(
-    String label,
-    double value,
-    double lo,
-    double hi,
-    ValueChanged<double> onChanged,
-    String shown,
-  ) {
-    return Row(
-      children: [
-        SizedBox(
-          width: 64,
-          child: Text(label, style: const TextStyle(fontSize: 12, color: Colors.white70)),
-        ),
-        Expanded(
-          child: Directionality(
-            textDirection: TextDirection.ltr,
-            child: Slider(
-              min: lo,
-              max: hi,
-              value: value.clamp(lo, hi).toDouble(),
-              activeColor: kAccent,
-              onChanged: (v) => setState(() => onChanged(v)),
-              onChangeEnd: (_) => WatermarkSettings.save(),
-            ),
-          ),
-        ),
-        SizedBox(
-          width: 44,
-          child: Text(
-            shown,
-            textAlign: TextAlign.end,
-            style: const TextStyle(fontSize: 11, color: Colors.white54),
-          ),
-        ),
-      ],
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final has = WatermarkSettings.hasImage;
-    return Scaffold(
-      appBar: AppBar(title: const Text('العلامة المائية'), backgroundColor: kBg),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          const Text(
-            'اختار العلامة ومكانها مرة واحدة، وهتتحط تلقائياً على كل المونتاجات '
-            'وتقسيم الشاشة لحد ما تغيّرها.',
-            style: TextStyle(fontSize: 12, color: Colors.white54, height: 1.5),
-          ),
-          const SizedBox(height: 14),
-          Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxHeight: 280),
-              child: AspectRatio(
-                aspectRatio: aspectOf(_aspect),
-                child: Container(
-                  decoration: BoxDecoration(
-                    border: Border.all(color: Colors.white24),
-                    gradient: const LinearGradient(
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
-                      colors: [Color(0xFF2B3550), Color(0xFF111726)],
-                    ),
-                  ),
-                  child: CustomPaint(
-                    size: Size.infinite,
-                    painter: _WmPreviewPainter(_img),
-                  ),
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(height: 10),
-          Wrap(
-            spacing: 8,
-            runSpacing: 4,
-            children: [
-              for (final e in _aspects.entries)
-                ChoiceChip(
-                  label: Text(e.value, style: const TextStyle(fontSize: 12)),
-                  selected: _aspect == e.key,
-                  selectedColor: kAccent,
-                  onSelected: (_) => setState(() => _aspect = e.key),
-                ),
-            ],
-          ),
-          const SizedBox(height: 14),
-          Row(
-            children: [
-              Expanded(
-                child: OutlinedButton.icon(
-                  style: OutlinedButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(vertical: 12),
-                    side: const BorderSide(color: kAccent),
-                  ),
-                  onPressed: _busy ? null : _pick,
-                  icon: _busy
-                      ? const SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2, color: kAccent),
-                        )
-                      : const Icon(Icons.add_photo_alternate, color: kAccent),
-                  label: Text(has ? 'تغيير الصورة' : 'اختيار صورة'),
-                ),
-              ),
-              if (has) ...[
-                const SizedBox(width: 10),
-                OutlinedButton.icon(
-                  style: OutlinedButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(vertical: 12),
-                    side: const BorderSide(color: Colors.redAccent),
-                  ),
-                  onPressed: _busy ? null : _remove,
-                  icon: const Icon(Icons.delete_outline, color: Colors.redAccent),
-                  label: const Text('إزالة', style: TextStyle(color: Colors.redAccent)),
-                ),
-              ],
-            ],
-          ),
-          if (has) ...[
-            const SizedBox(height: 16),
-            const Text(
-              'المكان الثابت',
-              style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: kAccent),
-            ),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 4,
-              children: [
-                for (var i = 0; i < _cornerNames.length; i++)
-                  ChoiceChip(
-                    label: Text(_cornerNames[i], style: const TextStyle(fontSize: 12)),
-                    selected: WatermarkSettings.corner == i,
-                    selectedColor: kAccent,
-                    onSelected: (_) {
-                      setState(() => WatermarkSettings.corner = i);
-                      WatermarkSettings.save();
-                    },
-                  ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            _slider('الحجم', WatermarkSettings.size, 0.05, 0.5, (v) => WatermarkSettings.size = v,
-                '${(WatermarkSettings.size * 100).round()}%'),
-            _slider('الشفافية', WatermarkSettings.opacity, 0.1, 1.0, (v) => WatermarkSettings.opacity = v,
-                '${(WatermarkSettings.opacity * 100).round()}%'),
-            _slider('الهامش', WatermarkSettings.margin, 0.0, 0.1, (v) => WatermarkSettings.margin = v,
-                '${(WatermarkSettings.margin * 100).round()}%'),
-          ],
-        ],
-      ),
-    );
-  }
-}
-
-/// سويتش بيظهر في صفحة المونتاج وتقسيم الشاشة لتفعيل/تعطيل العلامة لمونتاج معين
-Widget watermarkSwitch(bool value, void Function(bool) onChanged) {
-  if (!WatermarkSettings.hasImage) {
-    return const Text(
-      'مفيش علامة مائية محفوظة. تقدر تضيفها من الصفحة الرئيسية (العلامة المائية).',
-      style: TextStyle(fontSize: 11, color: Colors.white38),
-    );
-  }
-  return SwitchListTile(
-    contentPadding: EdgeInsets.zero,
-    activeColor: kAccent,
-    title: const Text('إضافة العلامة المائية', style: TextStyle(fontSize: 14)),
-    subtitle: const Text(
-      'بمكانها وحجمها المحفوظين من الصفحة الرئيسية',
-      style: TextStyle(fontSize: 11, color: Colors.white38),
-    ),
-    value: value,
-    onChanged: onChanged,
-  );
-}
-
 // ───────────────────────── Home ─────────────────────────
 
 class HomePage extends StatefulWidget {
@@ -1538,6 +1339,7 @@ class _HomePageState extends State<HomePage> {
     _initForegroundTask();
     _requestNotificationPermission();
     _load();
+    _checkCrash();
   }
 
   void _initForegroundTask() {
@@ -1565,6 +1367,41 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  /// لو التطبيق اتقفل فجأة وقت المونتاج، بنعرض آخر مرحلة وآخر أمر كان شغال
+  Future<void> _checkCrash() async {
+    final t = await CrashGuard.previousCrash();
+    if (t == null) return;
+    final errs = await CrashGuard.errorsTail();
+    await CrashGuard.done();
+    await CrashGuard.clearErrors();
+    if (!mounted) return;
+    final report = errs.isEmpty ? t : '$t\n--- errors ---\n$errs';
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: kSurface,
+        title: const Text('التطبيق اتقفل المرة اللي فاتت', style: TextStyle(fontSize: 15)),
+        content: SingleChildScrollView(
+          child: SelectableText(
+            report,
+            textDirection: TextDirection.ltr,
+            style: const TextStyle(fontSize: 10, color: Colors.white70),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Clipboard.setData(ClipboardData(text: report)),
+            child: const Text('نسخ'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('إغلاق'),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _load() async {
     final d = await montagesDir();
     final list = d
@@ -1587,11 +1424,6 @@ class _HomePageState extends State<HomePage> {
     _load();
   }
 
-  Future<void> _openWatermark() async {
-    await Navigator.push(context, MaterialPageRoute(builder: (_) => const WatermarkPage()));
-    if (mounted) setState(() {});
-  }
-
   Future<void> _open(File f) async {
     await Navigator.push<String>(
       context,
@@ -1606,35 +1438,6 @@ class _HomePageState extends State<HomePage> {
       await f.delete();
     } catch (_) {}
     _load();
-  }
-
-  Widget _watermarkCard() {
-    final has = WatermarkSettings.hasImage;
-    return Card(
-      color: kSurface,
-      margin: EdgeInsets.zero,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-      child: ListTile(
-        onTap: _openWatermark,
-        leading: has
-            ? ClipRRect(
-                borderRadius: BorderRadius.circular(6),
-                child: Container(
-                  width: 42,
-                  height: 42,
-                  color: Colors.black26,
-                  child: Image.file(File(WatermarkSettings.path!), fit: BoxFit.contain),
-                ),
-              )
-            : const Icon(Icons.branding_watermark, color: kAccent2),
-        title: const Text('العلامة المائية', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
-        subtitle: Text(
-          has ? 'مفعّلة • ثابتة على كل الفيديوهات' : 'لسه ما اخترتش علامة',
-          style: const TextStyle(fontSize: 11, color: Colors.white54),
-        ),
-        trailing: const Icon(Icons.chevron_left, color: Colors.white54),
-      ),
-    );
   }
 
   @override
@@ -1698,15 +1501,13 @@ class _HomePageState extends State<HomePage> {
                     ),
                     SizedBox(height: 4),
                     Text(
-                      'اختار 2 أو 3 مقاطع وتتشغل جنب بعض في شاشة واحدة',
+                      'كل جانب فيه فيديو أو أكتر، بقطع بالترتيب أو عشوائي أو ذكي',
                       style: TextStyle(color: Colors.white54, fontSize: 12),
                     ),
                   ],
                 ),
               ),
             ),
-            const SizedBox(height: 12),
-            _watermarkCard(),
             const Divider(height: 36, color: Colors.white12),
             const Text(
               'مونتاجاتك:',
@@ -1806,9 +1607,11 @@ class _ProjectPageState extends State<ProjectPage> {
   bool _slowmo = true;
   bool _pan = true;
   bool _keepOriginal = true;
-  bool _useWm = true; // تطبيق العلامة المائية الدائمة
+  bool _safe = true; // الوضع الآمن (أخف على الذاكرة)
   String? _musicPath;
   String? _musicName;
+  bool _beatSync = true; // القطع على إيقاع الموسيقى
+  String? _tpl; // القالب المختار
 
   // صور PiP وكتابة حرة فوق الفيديو
   final List<OverlayItem> _overlays = [];
@@ -1822,7 +1625,14 @@ class _ProjectPageState extends State<ProjectPage> {
   String _lastLog = '';
 
   static const double _td = 0.5; // مدة الانتقال
-  static const int _group = 8; // أقصى عدد مقاطع في عملية دمج واحدة
+
+  /// أقصى عدد مقاطع في عملية دمج واحدة (أقل = ذاكرة أقل)
+  int get _group => _safe ? (_hd ? 2 : 3) : (_hd ? 3 : 4);
+
+  /// خيارات FFmpeg لتقليل استهلاك الذاكرة واللوج
+  String get _ffo =>
+      '-hide_banner -loglevel warning -filter_threads ${_safe ? 1 : 2} -filter_complex_threads 1';
+
   String? _encInter;
   String? _encFinal;
 
@@ -1844,6 +1654,65 @@ class _ProjectPageState extends State<ProjectPage> {
     '1:1': 'مربع 1:1',
   };
 
+  static const _templates = {
+    'reels': 'ريلز سريع 🔥',
+    'cinema': 'سينمائي 🎬',
+    'memory': 'ذكرى دافئة 💛',
+    'party': 'حفلة نيون 🎉',
+  };
+
+  /// بيظبط الإعدادات (بيتنادى جوه setState بتاع الـ chips)
+  void _applyTemplate(String k) {
+    _tpl = k;
+    switch (k) {
+      case 'reels':
+        _aspect = '9:16';
+        _pace = 0;
+        _style = 'vivid';
+        _trMode = 1;
+        _targetSec = 30;
+        _pan = true;
+        _slowmo = true;
+        _blurFit = false;
+        break;
+      case 'cinema':
+        _aspect = '16:9';
+        _pace = 2;
+        _style = 'cinematic';
+        _trMode = 0;
+        _targetSec = 60;
+        _pan = true;
+        _slowmo = true;
+        _blurFit = false;
+        break;
+      case 'memory':
+        _aspect = '9:16';
+        _pace = 1;
+        _style = 'warm';
+        _trMode = 0;
+        _targetSec = 45;
+        _pan = true;
+        _slowmo = true;
+        _blurFit = false;
+        break;
+      case 'party':
+        _aspect = '9:16';
+        _pace = 0;
+        _style = 'neon';
+        _trMode = 2;
+        _targetSec = 30;
+        _pan = true;
+        _slowmo = false;
+        _blurFit = false;
+        _beatSync = true;
+        break;
+    }
+  }
+
+  String _runInfo() =>
+      'sources=${_sources.length} target=$_targetSec pace=$_pace hd=$_hd group=$_group safe=$_safe '
+      'style=$_style music=${_musicPath != null} beat=$_beatSync overlays=${_overlays.length}';
+
   void _toast(String msg) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
@@ -1851,6 +1720,7 @@ class _ProjectPageState extends State<ProjectPage> {
 
   void _set(String stage, double p) {
     if (!mounted) return;
+    CrashGuard.mark('$stage\n${_runInfo()}');
     setState(() {
       _status = stage;
       _progress = p.clamp(0.0, 1.0).toDouble();
@@ -1916,22 +1786,15 @@ class _ProjectPageState extends State<ProjectPage> {
 
   // ───── تشغيل أوامر FFmpeg ─────
 
-  Future<String?> _runForLogs(String cmd, void Function(int ms)? onTime) async {
-    final buf = StringBuffer();
-    final c = Completer<String?>();
-    await FFmpegKit.executeAsync(
-      cmd,
-      (session) async {
-        final code = await session.getReturnCode();
-        c.complete(ReturnCode.isSuccess(code) ? buf.toString() : null);
-      },
-      (log) => buf.write('${log.getMessage()}\n'),
-      onTime == null ? null : (s) => onTime(s.getTime().toInt()),
-    );
-    return c.future;
+  /// [only]: لو اتحدد، بنحتفظ بس بسطور اللوج اللي فيها النص ده (توفير ذاكرة)
+  Future<String?> _runForLogs(String cmd, void Function(int ms)? onTime, {String? only}) {
+    return ffRunForLogs(cmd, onTime, only: only);
   }
 
   Future<bool> _exec(String cmd, {void Function(int ms)? onTime}) async {
+    if (_busy) {
+      CrashGuard.mark('$_status\n${_runInfo()}\nCMD: ${cmd.length > 700 ? cmd.substring(0, 700) : cmd}');
+    }
     final c = Completer<bool>();
     var tail = '';
     await FFmpegKit.executeAsync(
@@ -1951,15 +1814,7 @@ class _ProjectPageState extends State<ProjectPage> {
     return c.future;
   }
 
-  Future<double?> _durationOf(String path) async {
-    try {
-      final s = await FFprobeKit.getMediaInformation(path);
-      final d = double.tryParse(s.getMediaInformation()?.getDuration() ?? '');
-      return (d != null && d > 0) ? d : null;
-    } catch (_) {
-      return null;
-    }
-  }
+  Future<double?> _durationOf(String path) => ffDurationOf(path);
 
   Future<bool> _hasAudioStream(String path) async {
     try {
@@ -1973,74 +1828,110 @@ class _ProjectPageState extends State<ProjectPage> {
 
   // ───── التحليل الذكي (صوت + حركة) ─────
 
-  Future<void> _analyze(SourceVideo v, void Function(double) onP) async {
-    final totalMs = max(1.0, v.duration * 1000);
-    String? audioText;
-    if (v.hasAudio) {
-      audioText = await _runForLogs(
-        '-hide_banner -loglevel info -i "${v.path}" -vn '
-        '-af "aresample=44100,asetnsamples=n=44100:p=0,astats=metadata=1:reset=1,'
-        'ametadata=print:key=lavfi.astats.Overall.RMS_level" -f null -',
-        (ms) => onP(0.4 * (ms / totalMs).clamp(0.0, 1.0).toDouble()),
-      );
-    }
-    if (_cancelled) return;
+  Future<void> _analyze(SourceVideo v, void Function(double) onP) {
+    return analyzeSource(v, () => _cancelled, onP);
+  }
 
-    final base = v.hasAudio ? 0.4 : 0.0;
-    final span = v.hasAudio ? 0.6 : 1.0;
-    final motionText = await _runForLogs(
-      '-hide_banner -loglevel info -i "${v.path}" -an '
-      '-vf "fps=2,scale=160:-2,select=\'gte(scene,0)\',metadata=print:key=lavfi.scene_score" -f null -',
-      (ms) => onP(base + span * (ms / totalMs).clamp(0.0, 1.0).toDouble()),
+  // ───── تحليل إيقاع الموسيقى ─────
+
+  /// بيرجّع أوقات الضربات (بالثواني) في الموسيقى. لو الموسيقى أقصر من المدة، بتتكرر.
+  Future<List<double>> _analyzeBeats(String path, double need) async {
+    final dur = await _durationOf(path) ?? need;
+    final span = min(dur, need + 2);
+    final text = await _runForLogs(
+      '-hide_banner -loglevel info -t ${span.toStringAsFixed(2)} -i "$path" -vn '
+      '-af "aresample=22050,asetnsamples=n=1102:p=0,astats=metadata=1:reset=1,'
+      'ametadata=print:key=lavfi.astats.Overall.RMS_level" -f null -',
+      null,
+      only: 'lavfi.',
     );
-    if (_cancelled) return;
+    if (text == null) return [];
 
-    final secs = max(1, v.duration.floor());
+    final re = RegExp(r'lavfi\.astats\.Overall\.RMS_level=(-?inf|-?[0-9]+(?:\.[0-9]+)?)');
+    final db = <double>[];
+    for (final m in re.allMatches(text)) {
+      final s = m.group(1)!;
+      final v = s.contains('inf') ? -60.0 : (double.tryParse(s) ?? -60.0);
+      db.add(max(-60.0, v));
+    }
+    final n = db.length;
+    if (n < 40) return [];
 
-    final audio = List<double>.filled(secs, 0.0);
-    var gotAudio = false;
-    if (audioText != null) {
-      final re = RegExp(r'lavfi\.astats\.Overall\.RMS_level=(-?inf|-?[0-9]+(?:\.[0-9]+)?)');
-      final ms = re.allMatches(audioText).toList();
-      for (var i = 0; i < ms.length && i < secs; i++) {
-        final s = ms[i].group(1)!;
-        final db = s.contains('inf') ? -90.0 : (double.tryParse(s) ?? -90.0);
-        audio[i] = ((db + 50) / 40).clamp(0.0, 1.0).toDouble();
-        gotAudio = true;
-      }
+    const hop = 1102 / 22050; // مدة كل قراءة بالثواني
+    final flux = List<double>.filled(n, 0.0);
+    for (var i = 1; i < n; i++) {
+      flux[i] = max(0.0, db[i] - db[i - 1]);
     }
 
-    final motion = List<double>.filled(secs, 0.0);
-    final cuts = <double>[];
-    var gotMotion = false;
-    if (motionText != null) {
-      final re = RegExp(r'lavfi\.scene_score=([0-9.]+)');
-      final vals = re.allMatches(motionText).map((m) => double.tryParse(m.group(1)!) ?? 0.0).toList();
-      for (var i = 0; i < vals.length; i++) {
-        final t = i / 2.0;
-        final sec = t.floor();
-        if (vals[i] > 0.45) cuts.add(t);
-        if (sec < secs) {
-          final m = (min(vals[i], 0.45) / 0.25).clamp(0.0, 1.0).toDouble();
-          if (m > motion[sec]) motion[sec] = m;
-          gotMotion = true;
+    final beats = <double>[];
+    var lastIdx = -100;
+    const w = 20; // نافذة المقارنة المحلية (حوالي ثانية في كل اتجاه)
+    for (var i = 1; i < n - 1; i++) {
+      if (flux[i] < 2.0) continue;
+      if (flux[i] < flux[i - 1] || flux[i] <= flux[i + 1]) continue;
+      final a = max(0, i - w);
+      final b = min(n - 1, i + w);
+      var sum = 0.0;
+      var sq = 0.0;
+      for (var k = a; k <= b; k++) {
+        sum += flux[k];
+        sq += flux[k] * flux[k];
+      }
+      final cnt = b - a + 1;
+      final mean = sum / cnt;
+      final std = sqrt(max(0.0, sq / cnt - mean * mean));
+      if (flux[i] < mean + 0.8 * std) continue;
+
+      if (i - lastIdx < 5) {
+        // أقل من ربع ثانية من الضربة اللي قبلها: نسيب الأقوى
+        if (beats.isNotEmpty && flux[i] > flux[lastIdx]) {
+          beats[beats.length - 1] = i * hop;
+          lastIdx = i;
         }
+        continue;
       }
+      beats.add(i * hop);
+      lastIdx = i;
     }
 
-    final scores = List<double>.filled(secs, 0.0);
-    for (var i = 0; i < secs; i++) {
-      if (gotAudio && gotMotion) {
-        scores[i] = 0.55 * audio[i] + 0.45 * motion[i];
-      } else if (gotAudio) {
-        scores[i] = audio[i];
-      } else if (gotMotion) {
-        scores[i] = motion[i];
+    if (dur > 0 && dur < need + 2 && beats.isNotEmpty) {
+      final base = List<double>.from(beats);
+      var k = 1;
+      while (k * dur < need + 2 && k < 200) {
+        for (final b in base) {
+          beats.add(b + k * dur);
+        }
+        k++;
       }
     }
-    v.scores = (gotAudio || gotMotion) ? scores : [];
-    v.cuts = cuts;
-    v.analyzed = true;
+    return beats;
+  }
+
+  /// بيحسب أطوال المقاطع بحيث كل انتقال ينزل على ضربة
+  List<double> _beatLens(List<double> beats, double lo, double hi, Random rng) {
+    final lens = <double>[];
+    var prev = _td / 2; // منتصف الانتقال السابق (للمقطع الأول = نص مدة الانتقال)
+    var total = 0.0;
+    var guard = 0;
+    while (total < _targetSec && guard++ < 900) {
+      final minB = prev + lo - _td;
+      final maxB = prev + hi - _td;
+      var cands = beats.where((b) => b >= minB && b <= maxB).toList();
+      if (cands.isEmpty) {
+        cands = beats.where((b) => b >= minB && b <= maxB + 0.5).toList();
+      }
+      final double b = cands.isNotEmpty
+          ? cands[rng.nextInt(cands.length)]
+          : prev + (lo + hi) / 2 - _td; // مفيش ضربة مناسبة: نقطع في النص
+      final len = b - prev + _td;
+      total += lens.isEmpty ? len : len - _td;
+      lens.add(len);
+      prev = b;
+    }
+    if (lens.length > 1 && total > _targetSec) {
+      lens[lens.length - 1] = max(lo, lens.last - (total - _targetSec));
+    }
+    return lens;
   }
 
   // ───── التخطيط: اختيار اللحظات ─────
@@ -2067,32 +1958,9 @@ class _ProjectPageState extends State<ProjectPage> {
     return sum;
   }
 
-  bool _overlaps(List<List<double>> used, double s, double e) {
-    return used.any((u) => s < u[1] + 0.3 && e > u[0] - 0.3);
-  }
-
-  double _windowScore(SourceVideo v, double s, double len) {
-    final a = s.floor();
-    final b = min(v.scores.length - 1, (s + len).ceil() - 1);
-    if (a >= v.scores.length || b < a) return 0.0;
-    var sum = 0.0;
-    var n = 0;
-    for (var i = a; i <= b; i++) {
-      sum += v.scores[i];
-      n++;
-    }
-    double sc = n == 0 ? 0.0 : sum / n;
-    for (final c in v.cuts) {
-      if (c > s + 0.4 && c < s + len - 0.4) {
-        sc -= 0.5; // قطع مشهد في نص المقطع = مش حلو
-        break;
-      }
-    }
-    return sc;
-  }
-
-  List<ClipPlan> _plan(Random rng) {
+  List<ClipPlan> _plan(Random rng, {List<double> beats = const []}) {
     final (lo, hi) = _paceRange();
+    final beatMode = beats.length >= 4;
     final usable = <int>[];
     for (var i = 0; i < _sources.length; i++) {
       if (_sources[i].duration >= lo + 0.1) usable.add(i);
@@ -2101,23 +1969,33 @@ class _ProjectPageState extends State<ProjectPage> {
 
     // 1) أطوال المقاطع
     final lens = <double>[];
-    var total = 0.0;
-    while (total < _targetSec && lens.length < 900) {
-      final len = lo + rng.nextDouble() * (hi - lo);
-      total += lens.isEmpty ? len : len - _td;
-      lens.add(len);
-    }
-    if (lens.length > 1 && total > _targetSec) {
-      lens[lens.length - 1] = max(lo, lens.last - (total - _targetSec));
+    if (beatMode) {
+      final maxSrc = usable.map((i) => _sources[i].duration).reduce(max);
+      lens.addAll(_beatLens(beats, lo, min(hi, max(lo, maxSrc - 0.15)), rng));
+    } else {
+      var total = 0.0;
+      while (total < _targetSec && lens.length < 900) {
+        final len = lo + rng.nextDouble() * (hi - lo);
+        total += lens.isEmpty ? len : len - _td;
+        lens.add(len);
+      }
+      if (lens.length > 1 && total > _targetSec) {
+        lens[lens.length - 1] = max(lo, lens.last - (total - _targetSec));
+      }
     }
 
     // 2) توزيع المقاطع على الفيديوهات (بوزن مدة كل فيديو)
-    final assigned = <int, List<double>>{};
-    for (final len in lens) {
-      final cands = usable
+    final assigned = <int, List<(int, double)>>{};
+    for (var li = 0; li < lens.length; li++) {
+      final len = lens[li];
+      var cands = usable
           .where((i) => (assigned[i]?.length ?? 0) < max(1, (_sources[i].duration / (hi + 0.5)).floor()))
           .toList();
       if (cands.isEmpty) break;
+      if (beatMode) {
+        final fit = cands.where((i) => _sources[i].duration >= len + 0.1).toList();
+        if (fit.isNotEmpty) cands = fit;
+      }
       final sumW = cands.fold<double>(0, (a, i) => a + _sources[i].duration);
       var r = rng.nextDouble() * sumW;
       var pick = cands.last;
@@ -2128,7 +2006,7 @@ class _ProjectPageState extends State<ProjectPage> {
           break;
         }
       }
-      assigned.putIfAbsent(pick, () => []).add(len);
+      assigned.putIfAbsent(pick, () => []).add((li, len));
     }
 
     // 3) اختيار أفضل نافذة لكل مقطع
@@ -2136,14 +2014,14 @@ class _ProjectPageState extends State<ProjectPage> {
     assigned.forEach((si, lenList) {
       final v = _sources[si];
       final used = <List<double>>[];
-      for (final want in lenList) {
+      for (final (li, want) in lenList) {
         final len = min(want, v.duration - 0.1);
         double? bestStart;
         var bestScore = -1e9;
         if (_smart && v.scores.isNotEmpty) {
           for (var s = 0.0; s + len <= v.duration - 0.05; s += 0.5) {
-            if (_overlaps(used, s, s + len)) continue;
-            final sc = _windowScore(v, s, len) + rng.nextDouble() * 0.08;
+            if (rangesOverlap(used, s, s + len)) continue;
+            final sc = scoreWindow(v, s, len) + rng.nextDouble() * 0.08;
             if (sc > bestScore) {
               bestScore = sc;
               bestStart = s;
@@ -2152,7 +2030,7 @@ class _ProjectPageState extends State<ProjectPage> {
         } else {
           for (var k = 0; k < 60; k++) {
             final s = rng.nextDouble() * max(0.0, v.duration - len - 0.1);
-            if (_overlaps(used, s, s + len)) continue;
+            if (rangesOverlap(used, s, s + len)) continue;
             bestStart = s;
             bestScore = rng.nextDouble();
             break;
@@ -2167,6 +2045,7 @@ class _ProjectPageState extends State<ProjectPage> {
           len: len,
           slow: false,
           score: bestScore,
+          order: li,
         ));
       }
     });
@@ -2185,7 +2064,10 @@ class _ProjectPageState extends State<ProjectPage> {
     }
 
     // 5) الترتيب
-    if (_smart) {
+    if (beatMode) {
+      // لازم نحافظ على ترتيب الأطوال علشان القطع ينزل على الضربات
+      plans.sort((a, b) => a.order.compareTo(b.order));
+    } else if (_smart) {
       plans.sort((a, b) =>
           a.source != b.source ? a.source.compareTo(b.source) : a.start.compareTo(b.start));
     } else {
@@ -2283,10 +2165,11 @@ class _ProjectPageState extends State<ProjectPage> {
 
   Future<void> _detectEncoder() async {
     if (_encInter != null) return;
+    final t = _safe ? 1 : 2;
     final candidates = <List<String>>[
       [
-        '-c:v libx264 -preset ultrafast -crf 18 -pix_fmt yuv420p',
-        '-c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p',
+        '-c:v libx264 -preset ultrafast -crf 18 -pix_fmt yuv420p -threads $t',
+        '-c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p -threads $t',
       ],
       [
         '-c:v h264_mediacodec -b:v 14M -pix_fmt yuv420p',
@@ -2380,7 +2263,7 @@ class _ProjectPageState extends State<ProjectPage> {
             'atrim=duration=$len,asetpts=PTS-STARTPTS[aud]'
         : 'anullsrc=r=44100:cl=stereo,atrim=duration=$len,asetpts=PTS-STARTPTS[aud]';
 
-    final cmd = '-y -ss ${p.start.toStringAsFixed(3)} -t ${p.srcLen.toStringAsFixed(3)} '
+    final cmd = '-y $_ffo -ss ${p.start.toStringAsFixed(3)} -t ${p.srcLen.toStringAsFixed(3)} '
         '-i "${v.path}" -filter_complex "$vf;$af" -map "[v]" -map "[aud]" -t $len '
         '$_encInter -c:a aac -b:a 192k -ar 44100 -ac 2 "$out"';
     return _exec(cmd);
@@ -2418,7 +2301,7 @@ class _ProjectPageState extends State<ProjectPage> {
       final c = _chain(n, lens, trs);
       final inputs = files.map((f) => '-i "$f"').join(' ');
       final fc = [...c.fc, '${c.v}null[vout]', '${c.a}anull[aout]'].join(';');
-      return '-y $inputs -filter_complex "$fc" -map "[vout]" -map "[aout]" '
+      return '-y $_ffo $inputs -filter_complex "$fc" -map "[vout]" -map "[aout]" '
           '$_encInter -c:a aac -b:a 192k -ar 44100 -ac 2 "$out"';
     }
 
@@ -2491,7 +2374,7 @@ class _ProjectPageState extends State<ProjectPage> {
     return (cur, curL);
   }
 
-  /// الدمج النهائي: انتقالات + صور وكتابة + علامة مائية + موسيقى + فيد
+  /// الدمج النهائي: انتقالات + صور وكتابة + موسيقى + فيد
   Future<bool> _finalize({
     required List<String> files,
     required List<double> lens,
@@ -2542,7 +2425,7 @@ class _ProjectPageState extends State<ProjectPage> {
       }
 
       final audioArgs = hasAudioOut ? '-map "[aout]" -c:a aac -b:a 192k -ar 44100 -ac 2' : '-an';
-      return '-y ${inputs.toString()}-filter_complex "${fc.join(';')}" -map "[vout]" $audioArgs '
+      return '-y $_ffo ${inputs.toString()}-filter_complex "${fc.join(';')}" -map "[vout]" $audioArgs '
           '-t $totalStr $_encFinal -movflags +faststart "$out"';
     }
 
@@ -2570,6 +2453,9 @@ class _ProjectPageState extends State<ProjectPage> {
       _status = 'جاري التجهيز…';
       _errorDetail = '';
     });
+    _encInter = null;
+    _encFinal = null;
+    CrashGuard.mark('بداية المونتاج\n${_runInfo()}');
 
     await FlutterForegroundTask.startService(
       notificationTitle: 'جاري عمل المونتاج',
@@ -2600,9 +2486,20 @@ class _ProjectPageState extends State<ProjectPage> {
         }
       }
 
+      // 1.5) إيقاع الموسيقى
+      var beats = <double>[];
+      if (_beatSync && _musicPath != null) {
+        _set('تحليل إيقاع الموسيقى…', aW);
+        beats = await _analyzeBeats(_musicPath!, _targetSec.toDouble());
+        if (_cancelled) throw 'cancel';
+        if (beats.length < 4) {
+          warns.add('ما قدرتش أحدد إيقاع واضح في الموسيقى، اتستخدم قطع عادي.');
+        }
+      }
+
       // 2) اختيار اللحظات
       _set('جاري اختيار أفضل اللحظات…', aW);
-      final plans = _plan(rng);
+      final plans = _plan(rng, beats: beats);
       if (plans.isEmpty) throw 'تعذر اختيار مقاطع، جرّب فيديوهات أطول';
       final plannedTotal = plans.fold<double>(0, (a, p) => a + p.len) - (plans.length - 1) * _td;
       if (plannedTotal < _targetSec * 0.85) {
@@ -2673,22 +2570,12 @@ class _ProjectPageState extends State<ProjectPage> {
       final (finalFiles, finalLens) = red;
       final total = finalLens.fold<double>(0, (a, b) => a + b) - (finalLens.length - 1) * _td;
 
-      // 6) الصور والكتابة + العلامة المائية (العلامة دايماً آخر طبقة فوق كل حاجة)
-      final layers = <OverlayLayer>[];
+      // 6) الصور والكتابة
+      var layers = <OverlayLayer>[];
       if (_overlays.any((e) => e.valid)) {
         _set('تجهيز الصور والكتابة…', _mStart + _mW * (_stepsDone / max(1, _stepsTotal)));
-        final ol = await buildOverlayLayers(_overlays, outW, outH, tmp.path, tag: 'g');
-        if (ol.isEmpty) warns.add('تعذر إنشاء الصور/الكتابة على الفيديو.');
-        layers.addAll(ol);
-      }
-      if (_useWm && WatermarkSettings.hasImage) {
-        _set('تجهيز العلامة المائية…', _mStart + _mW * (_stepsDone / max(1, _stepsTotal)));
-        final wl = await buildWatermarkLayer(outW, outH, tmp.path);
-        if (wl == null) {
-          warns.add('تعذر إضافة العلامة المائية.');
-        } else {
-          layers.add(wl);
-        }
+        layers = await buildOverlayLayers(_overlays, outW, outH, tmp.path);
+        if (layers.isEmpty) warns.add('تعذر إنشاء الصور/الكتابة على الفيديو.');
       }
 
       // 7) الدمج النهائي
@@ -2724,12 +2611,14 @@ class _ProjectPageState extends State<ProjectPage> {
       _set(msg, 1);
     } catch (e) {
       if (e != 'cancel' && mounted) setState(() => _errorDetail = _lastLog);
+      if (e != 'cancel') CrashGuard.logError('generate: $e');
       _set(e == 'cancel' ? 'تم الإلغاء' : 'حدث خطأ: $e', 0);
     } finally {
       await FlutterForegroundTask.stopService();
       try {
         await tmp.delete(recursive: true);
       } catch (_) {}
+      await CrashGuard.done();
       if (mounted) setState(() => _busy = false);
     }
 
@@ -2807,6 +2696,25 @@ class _ProjectPageState extends State<ProjectPage> {
                   child: ListView(
                     padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
                     children: [
+                      _section(
+                        'قوالب جاهزة (اختياري)',
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            _chips<String>(
+                              _templates.keys.toList(),
+                              _tpl ?? '',
+                              (v) => _templates[v]!,
+                              _applyTemplate,
+                            ),
+                            const SizedBox(height: 6),
+                            const Text(
+                              'القالب بيظبط الأبعاد والإيقاع والستايل والانتقالات والمدة، وتقدر تعدّل بعده.',
+                              style: TextStyle(fontSize: 11, color: Colors.white38),
+                            ),
+                          ],
+                        ),
+                      ),
                       _section('1) الفيديوهات', _buildSources()),
                       _section(
                         '2) مدة المونتاج: ${durLabel(_targetSec)}',
@@ -2878,6 +2786,12 @@ class _ProjectPageState extends State<ProjectPage> {
                             _switch('خلفية ضبابية', 'بدل قص الفيديو يملأ الشاشة بضبابية', _blurFit, (v) => _blurFit = v),
                             _switch('حركة بطيئة', 'للقطات الأقوى', _slowmo, (v) => _slowmo = v),
                             _switch('الصوت الأصلي', 'صوت الفيديوهات نفسها', _keepOriginal, (v) => _keepOriginal = v),
+                            _switch(
+                              'الوضع الآمن',
+                              'أبطأ شوية لكن أخف على الذاكرة ويقلل قفل التطبيق',
+                              _safe,
+                              (v) => _safe = v,
+                            ),
                           ],
                         ),
                       ),
@@ -2890,11 +2804,7 @@ class _ProjectPageState extends State<ProjectPage> {
                           onChanged: () => setState(() {}),
                         ),
                       ),
-                      _section(
-                        '10) العلامة المائية',
-                        watermarkSwitch(_useWm, (v) => setState(() => _useWm = v)),
-                      ),
-                      _section('11) موسيقى (اختياري)', _buildMusic()),
+                      _section('10) موسيقى (اختياري)', _buildMusic()),
                       const SizedBox(height: 70),
                     ],
                   ),
@@ -3017,30 +2927,42 @@ class _ProjectPageState extends State<ProjectPage> {
   }
 
   Widget _buildMusic() {
-    return Row(
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Expanded(
-          child: OutlinedButton.icon(
-            style: OutlinedButton.styleFrom(
-              padding: const EdgeInsets.symmetric(vertical: 12),
-              side: const BorderSide(color: Colors.white24),
+        Row(
+          children: [
+            Expanded(
+              child: OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                  side: const BorderSide(color: Colors.white24),
+                ),
+                onPressed: _pickMusic,
+                icon: const Icon(Icons.music_note, color: kAccent2),
+                label: Text(
+                  _musicName ?? 'اختيار ملف صوتي',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
             ),
-            onPressed: _pickMusic,
-            icon: const Icon(Icons.music_note, color: kAccent2),
-            label: Text(
-              _musicName ?? 'اختيار ملف صوتي',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ),
+            if (_musicPath != null)
+              IconButton(
+                icon: const Icon(Icons.close, color: Colors.white54),
+                onPressed: () => setState(() {
+                  _musicPath = null;
+                  _musicName = null;
+                }),
+              ),
+          ],
         ),
         if (_musicPath != null)
-          IconButton(
-            icon: const Icon(Icons.close, color: Colors.white54),
-            onPressed: () => setState(() {
-              _musicPath = null;
-              _musicName = null;
-            }),
+          _switch(
+            'قطع على إيقاع الموسيقى 🎵',
+            'الانتقالات بتنزل على ضربات الأغنية',
+            _beatSync,
+            (v) => _beatSync = v,
           ),
       ],
     );
@@ -3082,15 +3004,22 @@ class SplitPage extends StatefulWidget {
 
 class _SplitPageState extends State<SplitPage> {
   final _picker = ImagePicker();
-  final List<SourceVideo> _clips = [];
+  final List<SplitZone> _zones = [SplitZone(), SplitZone(), SplitZone()];
+  int _zoneCount = 2;
 
   String _layout = 'h2';
   String _aspect = '16:9';
   bool _hd = false;
   bool _cover = true; // true = قص لملء المساحة / false = عرض كامل بخلفية سوداء
-  bool _useWm = true; // تطبيق العلامة المائية الدائمة
 
-  // عناصر عامة فوق الفيديو كله (اختياري). كل مقطع له عناصره الخاصة جوه SourceVideo.overlays
+  int _cutMode = 0; // 0 بالترتيب كامل / 1 عشوائي / 2 ذكي
+  int _targetSec = 30;
+  int _pace = 1; // 0 سريع / 1 متوسط / 2 هادئ
+  String _style = 'none';
+  bool _perZoneStyle = false;
+  bool _safe = true;
+
+  // صور PiP وكتابة حرة فوق الفيديو
   final List<OverlayItem> _overlays = [];
 
   bool _busy = false;
@@ -3100,7 +3029,17 @@ class _SplitPageState extends State<SplitPage> {
   String _status = '';
   String _errorDetail = '';
   String _lastLog = '';
-  String? _enc;
+
+  String? _encInter;
+  String? _encFinal;
+
+  final Map<String, String> _gradeOf = {};
+  List<String> _mixOrder = ['none'];
+
+  int _unitsDone = 0;
+  int _unitsTotal = 1;
+  double _uStart = 0;
+  double _uSpan = 1;
 
   static const _aspects = {
     '9:16': 'ريلز 9:16',
@@ -3117,6 +3056,9 @@ class _SplitPageState extends State<SplitPage> {
     'bigLeft': 'واحد كبير يسار واتنين يمين',
   };
 
+  String get _ffo =>
+      '-hide_banner -loglevel warning -filter_threads ${_safe ? 1 : 2} -filter_complex_threads 1';
+
   void _toast(String msg) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
@@ -3124,6 +3066,7 @@ class _SplitPageState extends State<SplitPage> {
 
   void _set(String stage, double p) {
     if (!mounted) return;
+    CrashGuard.mark('split: $stage');
     setState(() {
       _status = stage;
       _progress = p.clamp(0.0, 1.0).toDouble();
@@ -3135,15 +3078,34 @@ class _SplitPageState extends State<SplitPage> {
     setState(() => _progress = p.clamp(0.0, 1.0).toDouble());
   }
 
+  void _unitProgress() {
+    _setP(_uStart + _uSpan * (_unitsDone / max(1, _unitsTotal)));
+  }
+
   // ───── التقسيمات ─────
 
-  int get _count => max(2, _clips.length);
-
-  List<String> _layoutOptions() => _count >= 3 ? ['h3', 'v3', 'bigTop', 'bigLeft'] : ['h2', 'v2'];
+    List<String> _layoutOptions() => _zoneCount >= 3 ? ['h3', 'v3', 'bigTop', 'bigLeft'] : ['h2', 'v2'];
 
   String _effLayout() {
     final o = _layoutOptions();
     return o.contains(_layout) ? _layout : o.first;
+  }
+
+  List<String> _zoneNames() {
+    switch (_effLayout()) {
+      case 'v2':
+        return ['فوق', 'تحت'];
+      case 'h3':
+        return ['الشمال', 'النص', 'اليمين'];
+      case 'v3':
+        return ['فوق', 'النص', 'تحت'];
+      case 'bigTop':
+        return ['الكبير (فوق)', 'تحت شمال', 'تحت يمين'];
+      case 'bigLeft':
+        return ['الكبير (شمال)', 'فوق يمين', 'تحت يمين'];
+      default:
+        return ['الشمال', 'اليمين'];
+    }
   }
 
   (int, int) _outputSize() {
@@ -3154,6 +3116,17 @@ class _SplitPageState extends State<SplitPage> {
         return _hd ? (1080, 1080) : (720, 720);
       default:
         return _hd ? (1080, 1920) : (720, 1280);
+    }
+  }
+
+  (double, double) _paceRange() {
+    switch (_pace) {
+      case 0:
+        return (2.0, 3.5);
+      case 2:
+        return (5.0, 8.0);
+      default:
+        return (3.0, 5.0);
     }
   }
 
@@ -3220,56 +3193,43 @@ class _SplitPageState extends State<SplitPage> {
 
   // ───── اختيار المقاطع ─────
 
-  Future<void> _addVideo() async {
-    if (_clips.length >= 3) {
-      _toast('الحد الأقصى 3 مقاطع');
-      return;
-    }
-    final x = await _picker.pickVideo(source: ImageSource.gallery);
-    if (x == null) return;
+  Future<void> _addClips(int z) async {
+    final files = await _picker.pickMultiVideo();
+    if (files.isEmpty) return;
     setState(() => _picking = true);
-    final v = await probeVideoFile(x.path, x.name);
-    if (!mounted) return;
-    setState(() {
-      _picking = false;
+    var failed = 0;
+    for (final x in files) {
+      if (_zones[z].clips.any((c) => c.path == x.path)) continue;
+      final v = await probeVideoFile(x.path, x.name);
       if (v != null) {
-        _clips.add(v);
+        _zones[z].clips.add(v);
+      } else {
+        failed++;
       }
-    });
-    if (v == null) _toast('تعذر قراءة الفيديو ده');
+    }
+    if (!mounted) return;
+    setState(() => _picking = false);
+    if (failed > 0) _toast('تعذر قراءة $failed فيديو');
   }
 
-  void _moveUp(int i) {
-    if (i <= 0) return;
+  void _moveClip(int z, int i, int dir) {
+    final l = _zones[z].clips;
+    final j = i + dir;
+    if (j < 0 || j >= l.length) return;
     setState(() {
-      final c = _clips.removeAt(i);
-      _clips.insert(i - 1, c);
+      final c = l.removeAt(i);
+      l.insert(j, c);
     });
   }
 
-  /// يفتح محرر الكتابة والصور الخاص بالمقطع ده بنسبة خانته بالظبط
-  Future<void> _editClip(int i) async {
-    final (w, h) = _outputSize();
-    final rects = _rects(_effLayout(), w, h);
-    if (i >= rects.length) return;
-    final r = rects[i];
-    await Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (_) => OverlayEditorPage(
-          items: _clips[i].overlays,
-          aspect: r[2] / r[3],
-          backdropVideo: _clips[i].path,
-          title: 'كتابة وصور المقطع ${i + 1}',
-        ),
-      ),
-    );
-    if (mounted) setState(() {});
-  }
+  double _zoneSum(SplitZone z) => z.clips.fold<double>(0, (a, c) => a + c.duration);
 
   // ───── FFmpeg ─────
 
   Future<bool> _exec(String cmd, {void Function(int ms)? onTime}) async {
+    if (_busy) {
+      CrashGuard.mark('split: $_status\nCMD: ${cmd.length > 700 ? cmd.substring(0, 700) : cmd}');
+    }
     final c = Completer<bool>();
     var tail = '';
     await FFmpegKit.executeAsync(
@@ -3290,60 +3250,289 @@ class _SplitPageState extends State<SplitPage> {
   }
 
   Future<void> _detectEncoder() async {
-    if (_enc != null) return;
-    const candidates = [
-      '-c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p',
-      '-c:v h264_mediacodec -b:v 10M -pix_fmt yuv420p',
-      '-c:v mpeg4 -q:v 3 -pix_fmt yuv420p',
+    if (_encInter != null) return;
+    final t = _safe ? 1 : 2;
+    final candidates = <List<String>>[
+      [
+        '-c:v libx264 -preset ultrafast -crf 18 -pix_fmt yuv420p -threads $t',
+        '-c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p -threads $t',
+      ],
+      [
+        '-c:v h264_mediacodec -b:v 14M -pix_fmt yuv420p',
+        '-c:v h264_mediacodec -b:v 10M -pix_fmt yuv420p',
+      ],
+      [
+        '-c:v mpeg4 -q:v 2 -pix_fmt yuv420p',
+        '-c:v mpeg4 -q:v 3 -pix_fmt yuv420p',
+      ],
     ];
     for (final c in candidates) {
-      final ok = await _exec('-y -f lavfi -i color=c=black:s=640x360:r=30:d=0.4 $c -f null -');
+      final ok = await _exec('-y -f lavfi -i color=c=black:s=640x360:r=30:d=0.4 ${c[0]} -f null -');
       if (ok) {
-        _enc = c;
+        _encInter = c[0];
+        _encFinal = c[1];
         return;
       }
     }
-    _enc = candidates.last;
+    _encInter = candidates.last[0];
+    _encFinal = candidates.last[1];
   }
 
-  String _cell(int i, int w, int h) {
-    if (_cover) {
-      return '[$i:v]fps=30,scale=$w:$h:force_original_aspect_ratio=increase,crop=$w:$h,setsar=1[c$i]';
+  // ───── الستايلات ─────
+
+  Future<void> _prepareStyles(int zc) async {
+    _gradeOf.clear();
+    final wanted = <String>{};
+    if (_perZoneStyle) {
+      for (var i = 0; i < zc; i++) {
+        wanted.add(_zones[i].style);
+      }
+    } else {
+      wanted.add(_style);
     }
-    return '[$i:v]fps=30,scale=$w:$h:force_original_aspect_ratio=decrease,'
-        'pad=$w:$h:(ow-iw)/2:(oh-ih)/2:black,setsar=1[c$i]';
+    final keys = <String>{};
+    for (final s in wanted) {
+      if (s == 'mix') {
+        keys.addAll(kStyleNames.keys.where((k) => k != 'none' && k != 'mix'));
+      } else {
+        keys.add(s);
+      }
+    }
+    final good = <String>[];
+    for (final k in keys) {
+      final g = gradeFor(k);
+      if (g.isEmpty) {
+        _gradeOf[k] = '';
+        continue;
+      }
+      if (_cancelled) return;
+      final ok = await _exec(
+        '-y -f lavfi -i color=c=gray:s=320x180:r=10:d=0.4 -vf "$g,format=yuv420p" -frames:v 2 -f null -',
+      );
+      if (ok) {
+        _gradeOf[k] = g;
+        good.add(k);
+      }
+    }
+    if (wanted.contains('mix')) {
+      good.shuffle(Random());
+      if (good.isEmpty) {
+        _gradeOf['none'] = '';
+        _mixOrder = ['none'];
+      } else {
+        _mixOrder = good;
+      }
+    }
   }
 
-  bool _plannedAudio() => _clips.any((c) => c.hasAudio && !c.muted);
+  String _styleKey(int zi, int k) {
+    final base = _perZoneStyle ? _zones[zi].style : _style;
+    if (base == 'mix') return _mixOrder[(k + zi) % _mixOrder.length];
+    return base;
+  }
 
-  String _buildCmd(
+  // ───── تخطيط المقاطع لكل جانب ─────
+
+  List<Seg> _planZone(SplitZone z, double total, Random rng) {
+    final segs = <Seg>[];
+    if (_cutMode == 0) {
+      for (final c in z.clips) {
+        segs.add(Seg(c, 0, c.duration));
+      }
+      return segs;
+    }
+
+    final (lo, hi) = _paceRange();
+    final usable = z.clips.where((c) => c.duration >= 0.8).toList();
+    if (usable.isEmpty) return segs;
+
+    final used = <SourceVideo, List<List<double>>>{};
+    SourceVideo? last;
+    var t = 0.0;
+    var guard = 0;
+    while (t < total - 0.05 && guard++ < 2000) {
+      var want = lo + rng.nextDouble() * (hi - lo);
+      if (total - t - want < 0.5) want = total - t;
+
+      var cands = usable;
+      if (usable.length > 1 && last != null) {
+        cands = usable.where((c) => c != last).toList();
+      }
+      final sumW = cands.fold<double>(0, (a, c) => a + c.duration);
+      var r = rng.nextDouble() * sumW;
+      var pick = cands.last;
+      for (final c in cands) {
+        r -= c.duration;
+        if (r <= 0) {
+          pick = c;
+          break;
+        }
+      }
+
+      final len = min(want, pick.duration - 0.05);
+      final u = used.putIfAbsent(pick, () => []);
+      double? best;
+      if (_cutMode == 2 && pick.scores.isNotEmpty) {
+        final step = pick.duration > 120 ? 1.0 : 0.5;
+        var bs = -1e9;
+        for (var s = 0.0; s + len <= pick.duration - 0.05; s += step) {
+          if (rangesOverlap(u, s, s + len)) continue;
+          final sc = scoreWindow(pick, s, len) + rng.nextDouble() * 0.08;
+          if (sc > bs) {
+            bs = sc;
+            best = s;
+          }
+        }
+      }
+      if (best == null) {
+        for (var k = 0; k < 40; k++) {
+          final s = rng.nextDouble() * max(0.0, pick.duration - len - 0.05);
+          if (!rangesOverlap(u, s, s + len)) {
+            best = s;
+            break;
+          }
+        }
+      }
+      best ??= rng.nextDouble() * max(0.0, pick.duration - len - 0.05);
+      u.add([best, best + len]);
+      segs.add(Seg(pick, best, len));
+      last = pick;
+      t += len;
+    }
+    return segs;
+  }
+
+  // ───── تجهيز الجانب (مقاطع صغيرة ثم دمج بدون إعادة ترميز) ─────
+
+  Future<bool> _renderSeg(Seg s, String out, int w, int h, String styleKey, bool zoneAudio) async {
+    final len = s.len.toStringAsFixed(3);
+    final grade = _gradeOf[styleKey] ?? '';
+    final v = s.v;
+    final realAudio = zoneAudio && v.hasAudio && !v.noAudio;
+    final attempts = <List<bool>>[
+      if (realAudio) [true, true],
+      if (realAudio) [false, true],
+      [true, false],
+      [false, false],
+    ];
+    final scaleF = _cover
+        ? 'scale=$w:$h:force_original_aspect_ratio=increase,crop=$w:$h'
+        : 'scale=$w:$h:force_original_aspect_ratio=decrease,pad=$w:$h:(ow-iw)/2:(oh-ih)/2:black';
+
+    for (final a in attempts) {
+      if (_cancelled) return false;
+      final g = (a[0] && grade.isNotEmpty) ? '$grade,' : '';
+      var fc = '[0:v]fps=30,$scaleF,${g}format=yuv420p,setsar=1[v]';
+      var maps = '-map "[v]"';
+      var audioArgs = '-an';
+      if (zoneAudio) {
+        final af = a[1]
+            ? '[0:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,'
+                'atrim=duration=$len,asetpts=PTS-STARTPTS[aud]'
+            : 'anullsrc=r=44100:cl=stereo,atrim=duration=$len,asetpts=PTS-STARTPTS[aud]';
+        fc += ';$af';
+        maps += ' -map "[aud]"';
+        audioArgs = '-c:a aac -b:a 192k -ar 44100 -ac 2';
+      }
+      final cmd = '-y $_ffo -ss ${s.start.toStringAsFixed(3)} -t $len -i "${v.path}" '
+          '-filter_complex "$fc" $maps -t $len $_encInter $audioArgs "$out"';
+      final ok = await _exec(cmd);
+      if (ok) {
+        if (zoneAudio && realAudio && !a[1]) v.noAudio = true;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  Future<({String path, bool audio, double dur})?> _buildZone(
+    int zi,
+    SplitZone zone,
+    List<Seg> segs,
+    int zw,
+    int zh,
+    String dir,
+    List<String> warns,
+  ) async {
+    final zoneAudio = !zone.muted && zone.clips.any((c) => c.hasAudio);
+    final files = <String>[];
+    for (var k = 0; k < segs.length; k++) {
+      if (_cancelled) return null;
+      _set('جانب ${zi + 1}: تجهيز المقطع ${k + 1}/${segs.length}…',
+          _uStart + _uSpan * (_unitsDone / max(1, _unitsTotal)));
+      final out = '$dir/z${zi}_s$k.mp4';
+      final ok = await _renderSeg(segs[k], out, zw, zh, _styleKey(zi, k), zoneAudio);
+      _unitsDone++;
+      _unitProgress();
+      if (ok) files.add(out);
+    }
+    if (files.isEmpty) return null;
+    if (files.length < segs.length) {
+      warns.add('جانب ${zi + 1}: ${segs.length - files.length} مقطع اتخطّى بسبب خطأ.');
+    }
+
+    String zonePath;
+    if (files.length == 1) {
+      zonePath = files.first;
+    } else {
+      _set('جانب ${zi + 1}: دمج المقاطع…', _uStart + _uSpan * (_unitsDone / max(1, _unitsTotal)));
+      final list = File('$dir/z$zi.txt');
+      await list.writeAsString(
+        files.map((f) => "file '${f.replaceAll("'", "'\\''")}'").join('\n'),
+      );
+      zonePath = '$dir/zone_$zi.mp4';
+      var ok = await _exec(
+        '-y -hide_banner -loglevel warning -f concat -safe 0 -i "${list.path}" -c copy "$zonePath"',
+      );
+      if (!ok && !_cancelled) {
+        ok = await _exec(
+          '-y $_ffo -f concat -safe 0 -i "${list.path}" $_encInter '
+          '${zoneAudio ? '-c:a aac -b:a 192k -ar 44100 -ac 2' : '-an'} "$zonePath"',
+        );
+      }
+      if (!ok) return null;
+      for (final f in files) {
+        try {
+          File(f).deleteSync();
+        } catch (_) {}
+      }
+    }
+    _unitsDone++;
+    _unitProgress();
+
+    final d = await ffDurationOf(zonePath) ?? segs.fold<double>(0, (a, s) => a + s.len);
+    return (path: zonePath, audio: zoneAudio, dur: d);
+  }
+
+  // ───── التركيب النهائي ─────
+
+  String _composeCmd(
     List<List<int>> rects,
     int w,
     int h,
     double total,
     String out,
-    bool withAudio,
+    List<String> zoneFiles,
+    List<bool> zoneAudio,
     List<OverlayLayer> layers,
+    bool withAudio,
   ) {
-    final n = _clips.length;
+    final n = zoneFiles.length;
     final totalStr = total.toStringAsFixed(3);
 
     final inputs = StringBuffer();
-    for (final c in _clips) {
-      // تكرار المقاطع الأقصر لحد ما الأطول يخلص
-      inputs.write('-stream_loop -1 -i "${c.path}" ');
+    for (final f in zoneFiles) {
+      // الجانب الأقصر بيتكرر لحد ما الأطول يخلص
+      inputs.write('-stream_loop -1 -i "$f" ');
     }
-    // الطبقات (كتابة كل خانة + العامة + العلامة المائية) بعد مقاطع الفيديو في ترتيب المدخلات
     for (final l in layers) {
       inputs.write('-loop 1 -framerate 30 -i "${l.png}" ');
     }
 
     final fc = <String>['color=c=black:s=${w}x$h:r=30[bg]'];
-    for (var i = 0; i < n; i++) {
-      fc.add(_cell(i, rects[i][2], rects[i][3]));
-    }
     var prev = '[bg]';
     for (var i = 0; i < n; i++) {
+      fc.add('[$i:v]fps=30,setsar=1[c$i]');
       fc.add('$prev[c$i]overlay=${rects[i][0]}:${rects[i][1]}[t$i]');
       prev = '[t$i]';
     }
@@ -3351,11 +3540,10 @@ class _SplitPageState extends State<SplitPage> {
     fc.addAll(o.fc);
     fc.add('${o.label}format=yuv420p[vout]');
 
-    // الصوت: دمج كل الأصوات غير المكتومة
     final audIdx = <int>[];
     if (withAudio) {
       for (var i = 0; i < n; i++) {
-        if (_clips[i].hasAudio && !_clips[i].muted) audIdx.add(i);
+        if (zoneAudio[i]) audIdx.add(i);
       }
     }
     if (audIdx.isNotEmpty) {
@@ -3373,15 +3561,16 @@ class _SplitPageState extends State<SplitPage> {
     }
 
     final audioArgs = audIdx.isNotEmpty ? '-map "[aout]" -c:a aac -b:a 192k -ar 44100 -ac 2' : '-an';
-    return '-y ${inputs.toString()}-filter_complex "${fc.join(';')}" -map "[vout]" $audioArgs '
-        '-t $totalStr $_enc -movflags +faststart "$out"';
+    return '-y $_ffo ${inputs.toString()}-filter_complex "${fc.join(';')}" -map "[vout]" $audioArgs '
+        '-t $totalStr $_encFinal -movflags +faststart "$out"';
   }
 
   // ───── التشغيل ─────
 
   Future<void> _generate() async {
-    if (_clips.length < 2) {
-      _toast('اختار مقطعين على الأقل');
+    final zs = _zones.take(_zoneCount).toList();
+    if (zs.any((z) => z.clips.isEmpty)) {
+      _toast('كل جانب لازم يكون فيه فيديو واحد على الأقل');
       return;
     }
     setState(() {
@@ -3391,6 +3580,9 @@ class _SplitPageState extends State<SplitPage> {
       _status = 'جاري التجهيز…';
       _errorDetail = '';
     });
+    _encInter = null;
+    _encFinal = null;
+    CrashGuard.mark('split: بداية');
 
     await FlutterForegroundTask.startService(
       notificationTitle: 'جاري تقسيم الشاشة',
@@ -3404,57 +3596,87 @@ class _SplitPageState extends State<SplitPage> {
     String? resultPath;
     String? partialPath;
     try {
+      final warns = <String>[];
+      final rng = Random();
       await _detectEncoder();
       final (w, h) = _outputSize();
       final rects = _rects(_effLayout(), w, h);
-      final total = _clips.map((c) => c.duration).reduce(max);
 
+      // 1) تحليل (للوضع الذكي بس)
+      var aSpan = 0.0;
+      if (_cutMode == 2) {
+        final all = <SourceVideo>[
+          for (final z in zs) ...z.clips,
+        ].where((c) => !c.analyzed).toList();
+        aSpan = all.isEmpty ? 0.0 : 0.1;
+        for (var i = 0; i < all.length; i++) {
+          _set('تحليل المقطع ${i + 1}/${all.length} (الصوت والحركة)…', aSpan * i / all.length);
+          await analyzeSource(all[i], () => _cancelled, (f) => _setP(aSpan * (i + f) / all.length));
+          if (_cancelled) throw 'cancel';
+        }
+      }
+
+      // 2) الستايلات
+      _set('تجهيز الستايلات…', aSpan);
+      await _prepareStyles(zs.length);
+      if (_cancelled) throw 'cancel';
+
+      // 3) التخطيط
+      var total = _targetSec.toDouble();
+      if (_cutMode == 0) {
+        total = zs.map(_zoneSum).reduce(max);
+      }
+      final plans = <List<Seg>>[
+        for (final z in zs) _planZone(z, total, rng),
+      ];
+      if (plans.any((p) => p.isEmpty)) throw 'تعذر اختيار مقاطع، جرّب فيديوهات أطول';
+      _unitsTotal = plans.fold<int>(0, (a, p) => a + p.length) + zs.length;
+      _unitsDone = 0;
+      _uStart = aSpan;
+      _uSpan = 0.8 - aSpan;
+
+      // 4) تجهيز كل جانب لوحده
+      final zoneFiles = <String>[];
+      final zoneAudio = <bool>[];
+      var maxDur = 0.0;
+      for (var i = 0; i < zs.length; i++) {
+        final r = await _buildZone(i, zs[i], plans[i], rects[i][2], rects[i][3], tmp.path, warns);
+        if (_cancelled) throw 'cancel';
+        if (r == null) throw 'فشل تجهيز الجانب ${i + 1}';
+        zoneFiles.add(r.path);
+        zoneAudio.add(r.audio);
+        maxDur = max(maxDur, r.dur);
+      }
+      if (_cutMode == 0) total = maxDur;
+      if (total <= 0) throw 'مدة الفيديو غير صالحة';
+
+      // 5) الصور والكتابة
+      var layers = <OverlayLayer>[];
+      if (_overlays.any((e) => e.valid)) {
+        _set('تجهيز الصور والكتابة…', 0.8);
+        layers = await buildOverlayLayers(_overlays, w, h, tmp.path);
+        if (layers.isEmpty) warns.add('تعذر إنشاء الصور/الكتابة على الفيديو.');
+      }
+
+      // 6) التركيب النهائي
       final dir = await montagesDir();
       final path = '${dir.path}/split_${DateTime.now().millisecondsSinceEpoch}.mp4';
       partialPath = path;
+      _set('الدمج النهائي في شاشة واحدة…', 0.8);
+      void prog(int ms) =>
+          _setP(0.8 + 0.2 * (ms / (max(0.5, total) * 1000)).clamp(0.0, 1.0).toDouble());
 
-      // الطبقات: كتابة كل خانة (بحجم الخانة ومكانها) ← العامة ← العلامة المائية فوق الكل
-      final layers = <OverlayLayer>[];
-      final wantOverlays = _overlays.any((e) => e.valid) || _clips.any((c) => c.overlays.any((e) => e.valid));
-      if (wantOverlays) {
-        _set('تجهيز الصور والكتابة…', 0);
-        for (var i = 0; i < _clips.length; i++) {
-          if (!_clips[i].overlays.any((e) => e.valid)) continue;
-          layers.addAll(await buildOverlayLayers(
-            _clips[i].overlays,
-            rects[i][2],
-            rects[i][3],
-            tmp.path,
-            tag: 'c$i',
-            x: rects[i][0],
-            y: rects[i][1],
-          ));
-        }
-        if (_overlays.any((e) => e.valid)) {
-          layers.addAll(await buildOverlayLayers(_overlays, w, h, tmp.path, tag: 'g'));
-        }
-      }
-      final overlayFailed = wantOverlays && layers.isEmpty;
-
-      var wmFailed = false;
-      if (_useWm && WatermarkSettings.hasImage) {
-        _set('تجهيز العلامة المائية…', 0);
-        final wl = await buildWatermarkLayer(w, h, tmp.path);
-        if (wl == null) {
-          wmFailed = true;
-        } else {
-          layers.add(wl);
-        }
-      }
-
-      _set('جاري دمج المقاطع في شاشة واحدة…', 0);
-      void prog(int ms) => _setP(ms / (max(0.5, total) * 1000));
-
-      final planned = _plannedAudio();
-      var ok = await _exec(_buildCmd(rects, w, h, total, path, true, layers), onTime: prog);
+      final planned = zoneAudio.any((a) => a);
+      var ok = await _exec(
+        _composeCmd(rects, w, h, total, path, zoneFiles, zoneAudio, layers, true),
+        onTime: prog,
+      );
       var dropped = false;
       if (!ok && !_cancelled && planned) {
-        ok = await _exec(_buildCmd(rects, w, h, total, path, false, layers), onTime: prog);
+        ok = await _exec(
+          _composeCmd(rects, w, h, total, path, zoneFiles, zoneAudio, layers, false),
+          onTime: prog,
+        );
         dropped = ok;
       }
       if (_cancelled) throw 'cancel';
@@ -3463,11 +3685,13 @@ class _SplitPageState extends State<SplitPage> {
       resultPath = path;
       var msg = 'تم! الفيديو جاهز 🎉';
       if (dropped) msg += '\n⚠️ تعذر دمج الصوت، فالفيديو طلع صامت.';
-      if (overlayFailed) msg += '\n⚠️ تعذر إنشاء الصور/الكتابة على الفيديو.';
-      if (wmFailed) msg += '\n⚠️ تعذر إضافة العلامة المائية.';
+      for (final wn in warns) {
+        msg += '\n⚠️ $wn';
+      }
       _set(msg, 1);
     } catch (e) {
       if (e != 'cancel' && mounted) setState(() => _errorDetail = _lastLog);
+      if (e != 'cancel') CrashGuard.logError('split: $e');
       _set(e == 'cancel' ? 'تم الإلغاء' : 'حدث خطأ: $e', 0);
     } finally {
       await FlutterForegroundTask.stopService();
@@ -3480,6 +3704,7 @@ class _SplitPageState extends State<SplitPage> {
       try {
         await tmp.delete(recursive: true);
       } catch (_) {}
+      await CrashGuard.done();
       if (mounted) setState(() => _busy = false);
     }
 
@@ -3528,9 +3753,38 @@ class _SplitPageState extends State<SplitPage> {
     );
   }
 
+  Widget _switch(String title, String sub, bool value, void Function(bool) onChanged) {
+    return SwitchListTile(
+      contentPadding: EdgeInsets.zero,
+      activeColor: kAccent,
+      title: Text(title, style: const TextStyle(fontSize: 14)),
+      subtitle: Text(sub, style: const TextStyle(fontSize: 11, color: Colors.white38)),
+      value: value,
+      onChanged: (v) => setState(() => onChanged(v)),
+    );
+  }
+
+  Widget _styleDropdown(String value, void Function(String) onChanged) {
+    return DropdownButton<String>(
+      value: value,
+      isExpanded: true,
+      dropdownColor: kSurface,
+      items: kStyleNames.entries
+          .map((e) => DropdownMenuItem<String>(
+                value: e.key,
+                child: Text(e.value, style: const TextStyle(fontSize: 13)),
+              ))
+          .toList(),
+      onChanged: (v) {
+        if (v != null) setState(() => onChanged(v));
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final canStart = !_busy && !_picking && _clips.length >= 2;
+    final zs = _zones.take(_zoneCount).toList();
+    final canStart = !_busy && !_picking && zs.every((z) => z.clips.isNotEmpty);
     return PopScope(
       canPop: !_busy,
       child: Scaffold(
@@ -3546,12 +3800,13 @@ class _SplitPageState extends State<SplitPage> {
                   child: ListView(
                     padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
                     children: [
-                      _section('1) المقاطع (2 أو 3) — ولكل مقطع كتابته الخاصة', _buildClips()),
                       _section(
-                        '2) شكل التقسيم',
+                        '1) عدد الجوانب وشكل التقسيم',
                         Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
+                            _chips<int>([2, 3], _zoneCount, (v) => '$v جوانب', (v) => _zoneCount = v),
+                            const SizedBox(height: 8),
                             _chips<String>(
                               _layoutOptions(),
                               _effLayout(),
@@ -3560,16 +3815,36 @@ class _SplitPageState extends State<SplitPage> {
                             ),
                             const SizedBox(height: 12),
                             _buildPreview(),
-                            const SizedBox(height: 6),
-                            const Text(
-                              'المقطع رقم 1 بيبقى في الأعلى أو على الشمال، وتقدر تغيّر الترتيب بالسهم.',
-                              style: TextStyle(fontSize: 11, color: Colors.white38),
-                            ),
                           ],
                         ),
                       ),
                       _section(
-                        '3) الشكل والجودة',
+                        '2) الجوانب والمقاطع (أضف أكتر من فيديو في كل جانب)',
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            for (var z = 0; z < _zoneCount; z++) _zoneCard(z),
+                          ],
+                        ),
+                      ),
+                      _section('3) طريقة القطع', _buildCutMode()),
+                      _section(
+                        '4) الستايل (الفلاتر)',
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            _switch(
+                              'ستايل مختلف لكل جانب',
+                              'اختار ستايل لكل جانب من كارت الجانب',
+                              _perZoneStyle,
+                              (v) => _perZoneStyle = v,
+                            ),
+                            if (!_perZoneStyle) _styleDropdown(_style, (v) => _style = v),
+                          ],
+                        ),
+                      ),
+                      _section(
+                        '5) الشكل والجودة',
                         Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
@@ -3583,23 +3858,25 @@ class _SplitPageState extends State<SplitPage> {
                               (v) => v ? 'قص لملء المساحة' : 'عرض كامل (بحواف سوداء)',
                               (v) => _cover = v,
                             ),
+                            _switch(
+                              'الوضع الآمن',
+                              'أبطأ شوية لكن أخف على الذاكرة ويقلل قفل التطبيق',
+                              _safe,
+                              (v) => _safe = v,
+                            ),
                           ],
                         ),
                       ),
                       _section(
-                        '4) صور وكتابة فوق الفيديو كله (اختياري)',
+                        '6) صور وكتابة فوق الفيديو',
                         OverlaysCard(
                           items: _overlays,
                           aspect: _aspect,
-                          backdropVideo: _clips.isEmpty ? null : _clips.first.path,
+                          backdropVideo: _zones[0].clips.isEmpty ? null : _zones[0].clips.first.path,
                           onChanged: () => setState(() {}),
                         ),
                       ),
-                      _section(
-                        '5) العلامة المائية',
-                        watermarkSwitch(_useWm, (v) => setState(() => _useWm = v)),
-                      ),
-                      _buildInfo(),
+                      _buildInfo(zs),
                       const SizedBox(height: 70),
                     ],
                   ),
@@ -3624,6 +3901,238 @@ class _SplitPageState extends State<SplitPage> {
                 style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
               ),
             ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCutMode() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _chips<int>(
+          [0, 1, 2],
+          _cutMode,
+          (v) => const ['بالترتيب كامل', 'عشوائي 🎲', 'ذكي (صوت وحركة)'][v],
+          (v) => _cutMode = v,
+        ),
+        const SizedBox(height: 6),
+        if (_cutMode == 0)
+          const Text(
+            'كل جانب بيشغّل مقاطعه ورا بعض بالترتيب كاملة، والجانب الأقصر بيتكرر لحد ما الأطول يخلص.',
+            style: TextStyle(fontSize: 11, color: Colors.white38, height: 1.5),
+          )
+        else ...[
+          const Text(
+            'كل جانب بيتقص لمقاطع صغيرة من فيديوهاته، والمدة النهائية هي اللي تحددها.',
+            style: TextStyle(fontSize: 11, color: Colors.white38, height: 1.5),
+          ),
+          const SizedBox(height: 8),
+          Text('المدة: ${durLabel(_targetSec)}', style: const TextStyle(fontSize: 13)),
+          Directionality(
+            textDirection: TextDirection.ltr,
+            child: Slider(
+              min: 10,
+              max: 300,
+              divisions: 58,
+              value: _targetSec.toDouble().clamp(10.0, 300.0).toDouble(),
+              label: durLabel(_targetSec),
+              activeColor: kAccent,
+              onChanged: (v) => setState(() => _targetSec = (v / 5).round() * 5),
+            ),
+          ),
+          const Text('إيقاع القطع', style: TextStyle(fontSize: 12, color: Colors.white54)),
+          const SizedBox(height: 6),
+          _chips<int>([0, 1, 2], _pace, (v) => const ['سريع', 'متوسط', 'هادئ'][v], (v) => _pace = v),
+        ],
+      ],
+    );
+  }
+
+  Widget _zoneCard(int z) {
+    final zone = _zones[z];
+    final names = _zoneNames();
+    final name = z < names.length ? names[z] : 'جانب ${z + 1}';
+    final anyAudio = zone.clips.any((c) => c.hasAudio);
+    return Card(
+      color: kSurface,
+      margin: const EdgeInsets.only(top: 10),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                CircleAvatar(
+                  radius: 13,
+                  backgroundColor: kAccent,
+                  child: Text('${z + 1}', style: const TextStyle(fontSize: 12, color: Colors.white)),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '$name  •  ${zone.clips.length} مقطع (${fmtDur(_zoneSum(zone))})',
+                    style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold),
+                  ),
+                ),
+                if (anyAudio)
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    tooltip: zone.muted ? 'تشغيل الصوت' : 'كتم الصوت',
+                    icon: Icon(
+                      zone.muted ? Icons.volume_off : Icons.volume_up,
+                      size: 22,
+                      color: zone.muted ? Colors.redAccent : kAccent2,
+                    ),
+                    onPressed: () => setState(() => zone.muted = !zone.muted),
+                  )
+                else
+                  const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 8),
+                    child: Icon(Icons.volume_off, size: 22, color: Colors.white24),
+                  ),
+              ],
+            ),
+            if (_perZoneStyle) ...[
+              const SizedBox(height: 6),
+              const Text('ستايل الجانب', style: TextStyle(fontSize: 11, color: Colors.white54)),
+              _styleDropdown(zone.style, (v) => zone.style = v),
+            ],
+            for (var i = 0; i < zone.clips.length; i++) _clipRow(z, i),
+            const SizedBox(height: 6),
+            OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(
+                padding: const EdgeInsets.symmetric(vertical: 10),
+                side: const BorderSide(color: kAccent),
+              ),
+              onPressed: _picking ? null : () => _addClips(z),
+              icon: _picking
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2, color: kAccent),
+                    )
+                  : const Icon(Icons.video_library, size: 18, color: kAccent),
+              label: Text(zone.clips.isEmpty ? 'إضافة فيديوهات للجانب ده' : 'إضافة فيديوهات أخرى'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _clipRow(int z, int i) {
+    final list = _zones[z].clips;
+    final c = list[i];
+    return ListTile(
+      dense: true,
+      contentPadding: EdgeInsets.zero,
+      leading: CircleAvatar(
+        radius: 11,
+        backgroundColor: Colors.white12,
+        child: Text('${i + 1}', style: const TextStyle(fontSize: 11, color: Colors.white70)),
+      ),
+      title: Text(
+        c.name,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: const TextStyle(fontSize: 12),
+      ),
+      subtitle: Text(
+        c.hasAudio ? fmtDur(c.duration) : '${fmtDur(c.duration)}  •  بدون صوت',
+        style: const TextStyle(fontSize: 11, color: Colors.grey),
+      ),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (i > 0)
+            IconButton(
+              visualDensity: VisualDensity.compact,
+              tooltip: 'تقديم',
+              icon: const Icon(Icons.arrow_upward, size: 18, color: Colors.white54),
+              onPressed: () => _moveClip(z, i, -1),
+            ),
+          if (i < list.length - 1)
+            IconButton(
+              visualDensity: VisualDensity.compact,
+              tooltip: 'تأخير',
+              icon: const Icon(Icons.arrow_downward, size: 18, color: Colors.white54),
+              onPressed: () => _moveClip(z, i, 1),
+            ),
+          IconButton(
+            visualDensity: VisualDensity.compact,
+            tooltip: 'حذف',
+            icon: const Icon(Icons.close, size: 18, color: Colors.white54),
+            onPressed: () => setState(() => list.removeAt(i)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildInfo(List<SplitZone> zs) {
+    if (zs.any((z) => z.clips.isEmpty)) {
+      return const Text(
+        'ضيف فيديو واحد على الأقل في كل جانب علشان تبدأ.',
+        style: TextStyle(fontSize: 11, color: kAccent2),
+      );
+    }
+    final String lenText;
+    if (_cutMode == 0) {
+      lenText = fmtDur(zs.map(_zoneSum).reduce(max));
+    } else {
+      lenText = fmtDur(_targetSec.toDouble());
+    }
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(color: kSurface, borderRadius: BorderRadius.circular(12)),
+      child: Text(
+        'مدة الفيديو النهائي: $lenText.\n'
+        'الأصوات كلها بتتدمج، وتقدر تكتم أي جانب من زرار السماعة في كارته.',
+        style: const TextStyle(fontSize: 12, color: Colors.white70, height: 1.5),
+      ),
+    );
+  }
+
+  Widget _buildPreview() {
+    final (w, h) = _outputSize();
+    final rects = _rects(_effLayout(), w, h);
+    return Center(
+      child: SizedBox(
+        height: 150,
+        child: AspectRatio(
+          aspectRatio: w / h,
+          child: LayoutBuilder(
+            builder: (context, cons) {
+              final sx = cons.maxWidth / w;
+              final sy = cons.maxHeight / h;
+              return Stack(
+                children: [
+                  for (var i = 0; i < rects.length; i++)
+                    Positioned(
+                      left: rects[i][0] * sx + 1,
+                      top: rects[i][1] * sy + 1,
+                      width: max(2.0, rects[i][2] * sx - 2),
+                      height: max(2.0, rects[i][3] * sy - 2),
+                      child: Container(
+                        decoration: BoxDecoration(
+                          color: kSurface,
+                          border: Border.all(color: kAccent),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: Center(
+                          child: Text(
+                            '${i + 1}',
+                            style: const TextStyle(fontWeight: FontWeight.bold, color: kAccent2),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              );
+            },
           ),
         ),
       ),
@@ -3683,152 +4192,13 @@ class _SplitPageState extends State<SplitPage> {
       ),
     );
   }
-
-  Widget _buildClips() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        OutlinedButton.icon(
-          style: OutlinedButton.styleFrom(
-            padding: const EdgeInsets.symmetric(vertical: 14),
-            side: const BorderSide(color: kAccent),
-          ),
-          onPressed: (_picking || _clips.length >= 3) ? null : _addVideo,
-          icon: _picking
-              ? const SizedBox(
-                  width: 18,
-                  height: 18,
-                  child: CircularProgressIndicator(strokeWidth: 2, color: kAccent),
-                )
-              : const Icon(Icons.video_library, color: kAccent),
-          label: Text(_clips.isEmpty ? 'اختيار مقطع' : 'إضافة مقطع (${_clips.length}/3)'),
-        ),
-        for (var i = 0; i < _clips.length; i++)
-          Card(
-            color: kSurface,
-            margin: const EdgeInsets.only(top: 8),
-            child: ListTile(
-              dense: true,
-              leading: CircleAvatar(
-                radius: 14,
-                backgroundColor: kAccent,
-                child: Text('${i + 1}', style: const TextStyle(color: Colors.white, fontSize: 12)),
-              ),
-              title: Text(
-                _clips[i].name,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 13),
-              ),
-              subtitle: Text(
-                () {
-                  final n = _clips[i].overlays.where((e) => e.valid).length;
-                  return n == 0 ? fmtDur(_clips[i].duration) : '${fmtDur(_clips[i].duration)}  •  $n عناصر';
-                }(),
-                style: const TextStyle(fontSize: 11, color: Colors.grey),
-              ),
-              trailing: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  IconButton(
-                    visualDensity: VisualDensity.compact,
-                    tooltip: 'كتابة وصور المقطع',
-                    icon: Icon(
-                      Icons.text_fields,
-                      size: 20,
-                      color: _clips[i].overlays.any((e) => e.valid) ? kAccent2 : Colors.white54,
-                    ),
-                    onPressed: () => _editClip(i),
-                  ),
-                  if (_clips[i].hasAudio)
-                    IconButton(
-                      visualDensity: VisualDensity.compact,
-                      icon: Icon(
-                        _clips[i].muted ? Icons.volume_off : Icons.volume_up,
-                        size: 20,
-                        color: _clips[i].muted ? Colors.redAccent : Colors.white54,
-                      ),
-                      onPressed: () => setState(() => _clips[i].muted = !_clips[i].muted),
-                    ),
-                  if (i > 0)
-                    IconButton(
-                      visualDensity: VisualDensity.compact,
-                      icon: const Icon(Icons.arrow_upward, size: 20, color: Colors.white54),
-                      onPressed: () => _moveUp(i),
-                    ),
-                  IconButton(
-                    visualDensity: VisualDensity.compact,
-                    icon: const Icon(Icons.close, size: 20, color: Colors.white54),
-                    onPressed: () => setState(() => _clips.removeAt(i)),
-                  ),
-                ],
-              ),
-            ),
-          ),
-      ],
-    );
-  }
-
-  Widget _buildPreview() {
-    final (w, h) = _outputSize();
-    final rects = _rects(_effLayout(), w, h);
-    return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxHeight: 220),
-        child: AspectRatio(
-          aspectRatio: w / h,
-          child: LayoutBuilder(
-            builder: (context, c) {
-              final sx = c.maxWidth / w;
-              final sy = c.maxHeight / h;
-              return Container(
-                decoration: BoxDecoration(border: Border.all(color: Colors.white24)),
-                child: Stack(
-                  children: [
-                    for (var i = 0; i < rects.length; i++)
-                      Positioned(
-                        left: rects[i][0] * sx,
-                        top: rects[i][1] * sy,
-                        width: rects[i][2] * sx,
-                        height: rects[i][3] * sy,
-                        child: Container(
-                          margin: const EdgeInsets.all(1),
-                          alignment: Alignment.center,
-                          color: i < _clips.length ? kAccent.withOpacity(0.35) : Colors.white10,
-                          child: Text(
-                            '${i + 1}',
-                            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
-              );
-            },
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildInfo() {
-    return const Padding(
-      padding: EdgeInsets.only(bottom: 8),
-      child: Text(
-        'مدة الفيديو النهائي = مدة أطول مقطع، والمقاطع الأقصر بتتكرر لحد ما الأطول يخلص. '
-        'الأصوات غير المكتومة بتتدمج مع بعض.',
-        style: TextStyle(fontSize: 11, color: Colors.white38, height: 1.5),
-      ),
-    );
-  }
 }
 
-// ───────────────────────── Player ─────────────────────────
+// ───────────────────── Player ─────────────────────
 
 class PlayerPage extends StatefulWidget {
   final File file;
   final bool fromProject;
-
   const PlayerPage({super.key, required this.file, required this.fromProject});
 
   @override
@@ -3836,39 +4206,28 @@ class PlayerPage extends StatefulWidget {
 }
 
 class _PlayerPageState extends State<PlayerPage> {
-  VideoPlayerController? _c;
+  late VideoPlayerController _c;
   bool _ready = false;
-  bool _failed = false;
-  bool _saving = false;
+  bool _busy = false;
 
   @override
   void initState() {
     super.initState();
-    _init();
-  }
-
-  Future<void> _init() async {
-    try {
-      final c = VideoPlayerController.file(widget.file);
-      await c.initialize();
-      await c.setLooping(true);
-      await c.play();
-      if (!mounted) {
-        await c.dispose();
-        return;
-      }
-      setState(() {
-        _c = c;
-        _ready = true;
-      });
-    } catch (_) {
-      if (mounted) setState(() => _failed = true);
-    }
+    _c = VideoPlayerController.file(widget.file);
+    _c.initialize().then((_) async {
+      if (!mounted) return;
+      await _c.setLooping(true);
+      await _c.play();
+      setState(() => _ready = true);
+    });
+    _c.addListener(() {
+      if (mounted) setState(() {});
+    });
   }
 
   @override
   void dispose() {
-    _c?.dispose();
+    _c.dispose();
     super.dispose();
   }
 
@@ -3878,24 +4237,26 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Future<void> _save() async {
-    if (_saving) return;
-    setState(() => _saving = true);
+    setState(() => _busy = true);
     try {
-      await Gal.putVideo(widget.file.path, album: 'المونتاج الذكي');
-      _toast('اتحفظ في المعرض ✅');
-    } catch (_) {
-      _toast('تعذر الحفظ في المعرض');
+      if (!await Gal.hasAccess(toAlbum: true)) {
+        final granted = await Gal.requestAccess(toAlbum: true);
+        if (!granted) {
+          _toast('لازم توافق على إذن الوصول للمعرض');
+          return;
+        }
+      }
+      await Gal.putVideo(widget.file.path, album: 'SmartMontage');
+      _toast('تم الحفظ في المعرض (ألبوم SmartMontage)');
+    } catch (e) {
+      _toast('حدث خطأ أثناء الحفظ: $e');
     } finally {
-      if (mounted) setState(() => _saving = false);
+      if (mounted) setState(() => _busy = false);
     }
   }
 
   Future<void> _share() async {
-    try {
-      await Share.shareXFiles([XFile(widget.file.path)]);
-    } catch (_) {
-      _toast('تعذرت المشاركة');
-    }
+    await Share.shareXFiles([XFile(widget.file.path)], text: 'مونتاج بالذكاء ✨');
   }
 
   Future<void> _delete() async {
@@ -3903,127 +4264,135 @@ class _PlayerPageState extends State<PlayerPage> {
       context: context,
       builder: (ctx) => AlertDialog(
         backgroundColor: kSurface,
-        title: const Text('حذف المونتاج؟', style: TextStyle(fontSize: 16)),
+        title: const Text('حذف المونتاج', style: TextStyle(fontSize: 16)),
+        content: const Text('هيتحذف نهائياً. متأكد؟'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
             child: const Text('إلغاء', style: TextStyle(color: Colors.grey)),
           ),
-          TextButton(
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent),
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('حذف', style: TextStyle(color: Colors.redAccent)),
+            child: const Text('حذف', style: TextStyle(color: Colors.white)),
           ),
         ],
       ),
     );
     if (ok != true) return;
-    await _c?.pause();
     ThumbService.forget(widget.file);
     try {
       await widget.file.delete();
     } catch (_) {}
-    if (mounted) Navigator.pop(context);
-  }
-
-  String _fmt(Duration d) {
-    final m = d.inMinutes.toString().padLeft(2, '0');
-    final s = (d.inSeconds % 60).toString().padLeft(2, '0');
-    return '$m:$s';
-  }
-
-  Widget _actionBtn(IconData icon, String label, Color color, VoidCallback? onTap) {
-    return Expanded(
-      child: InkWell(
-        borderRadius: BorderRadius.circular(12),
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 10),
-          child: Column(
-            children: [
-              Icon(icon, color: onTap == null ? Colors.white24 : color),
-              const SizedBox(height: 4),
-              Text(label, style: const TextStyle(fontSize: 12)),
-            ],
-          ),
-        ),
-      ),
-    );
+    if (mounted) Navigator.pop(context, 'deleted');
   }
 
   @override
   Widget build(BuildContext context) {
-    final c = _c;
+    final total = _c.value.duration.inMilliseconds.toDouble();
+    final pos = _c.value.position.inMilliseconds.toDouble().clamp(0.0, total <= 0 ? 1.0 : total).toDouble();
     return Scaffold(
-      appBar: AppBar(title: const Text('المعاينة'), backgroundColor: kBg),
+      backgroundColor: Colors.black,
+      appBar: AppBar(
+        backgroundColor: Colors.black,
+        title: const Text('المونتاج', style: TextStyle(fontSize: 16)),
+        actions: [
+          IconButton(
+            tooltip: 'حذف',
+            icon: const Icon(Icons.delete_outline, color: Colors.redAccent),
+            onPressed: _delete,
+          ),
+        ],
+      ),
       body: Column(
         children: [
           Expanded(
             child: Center(
-              child: _failed
-                  ? const Text('تعذر تشغيل الفيديو', style: TextStyle(color: Colors.grey))
-                  : (!_ready || c == null)
-                      ? const CircularProgressIndicator(color: kAccent)
-                      : GestureDetector(
-                          onTap: () => setState(() {
-                            c.value.isPlaying ? c.pause() : c.play();
-                          }),
-                          child: AspectRatio(
-                            aspectRatio: c.value.aspectRatio,
-                            child: Stack(
-                              alignment: Alignment.center,
-                              children: [
-                                VideoPlayer(c),
-                                if (!c.value.isPlaying)
-                                  const Icon(Icons.play_circle_fill, size: 64, color: Colors.white70),
-                              ],
-                            ),
+              child: !_ready
+                  ? const CircularProgressIndicator(color: kAccent)
+                  : GestureDetector(
+                      onTap: () => _c.value.isPlaying ? _c.pause() : _c.play(),
+                      child: Stack(
+                        alignment: Alignment.center,
+                        children: [
+                          AspectRatio(
+                            aspectRatio: _c.value.aspectRatio == 0 ? 9 / 16 : _c.value.aspectRatio,
+                            child: VideoPlayer(_c),
                           ),
-                        ),
+                          if (!_c.value.isPlaying)
+                            const Icon(Icons.play_circle_fill, size: 64, color: Colors.white70),
+                        ],
+                      ),
+                    ),
             ),
           ),
-          if (_ready && c != null)
-            ValueListenableBuilder<VideoPlayerValue>(
-              valueListenable: c,
-              builder: (context, v, _) {
-                final total = v.duration.inMilliseconds.toDouble();
-                final pos = v.position.inMilliseconds.toDouble().clamp(0.0, max(1.0, total)).toDouble();
-                return Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  child: Row(
-                    children: [
-                      Text(_fmt(v.position), style: const TextStyle(fontSize: 12, color: Colors.white54)),
-                      Expanded(
-                        child: Directionality(
-                          textDirection: TextDirection.ltr,
-                          child: Slider(
-                            min: 0,
-                            max: max(1.0, total),
-                            value: pos,
-                            activeColor: kAccent,
-                            onChanged: (x) => c.seekTo(Duration(milliseconds: x.round())),
-                          ),
+          Directionality(
+            textDirection: TextDirection.ltr,
+            child: Slider(
+              min: 0,
+              max: total <= 0 ? 1 : total,
+              value: pos,
+              activeColor: kAccent,
+              inactiveColor: Colors.white24,
+              onChanged: (v) => _c.seekTo(Duration(milliseconds: v.toInt())),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+            child: Column(
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: Colors.amber,
+                          padding: const EdgeInsets.symmetric(vertical: 14),
+                        ),
+                        onPressed: _busy ? null : _save,
+                        icon: const Icon(Icons.save_alt, color: Colors.black),
+                        label: const Text(
+                          'حفظ بالمعرض',
+                          style: TextStyle(color: Colors.black, fontWeight: FontWeight.bold),
                         ),
                       ),
-                      Text(_fmt(v.duration), style: const TextStyle(fontSize: 12, color: Colors.white54)),
-                    ],
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: kAccent,
+                          padding: const EdgeInsets.symmetric(vertical: 14),
+                        ),
+                        onPressed: _share,
+                        icon: const Icon(Icons.share, color: Colors.white),
+                        label: const Text(
+                          'مشاركة',
+                          style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                if (widget.fromProject) ...[
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(vertical: 14),
+                        side: const BorderSide(color: kAccent2),
+                      ),
+                      onPressed: () => Navigator.pop(context, 'remix'),
+                      icon: const Icon(Icons.casino, color: kAccent2),
+                      label: const Text(
+                        'مونتاج جديد بنفس الفيديوهات 🎲',
+                        style: TextStyle(color: kAccent2),
+                      ),
+                    ),
                   ),
-                );
-              },
-            ),
-          SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
-              child: Row(
-                children: [
-                  _actionBtn(Icons.download, 'حفظ', kAccent, _saving ? null : _save),
-                  _actionBtn(Icons.share, 'مشاركة', kAccent2, _share),
-                  if (widget.fromProject)
-                    _actionBtn(Icons.shuffle, 'مونتاج تاني', Colors.white70, () {
-                      Navigator.pop(context, 'remix');
-                    }),
-                  _actionBtn(Icons.delete_outline, 'حذف', Colors.redAccent, _delete),
                 ],
-              ),
+              ],
             ),
           ),
         ],
